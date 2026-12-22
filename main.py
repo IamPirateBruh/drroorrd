@@ -32,6 +32,7 @@ import video_engine as ve
 import quality_engine as qe
 from multi_quality import available_qualities, validate_qualities, quality_filename
 from bot_settings import POSITIONS, validate_backup, validate_watermark
+from intro_markup import parse_intro_markup, render_intro_markup
 
 from aiohttp import web
 from pyrogram import Client, filters
@@ -327,7 +328,7 @@ INTRO_FILE = SETTINGS_DIR / "intro_settings.json"
 INTRO_FIELDS = ("title", "promo", "website", "telegram", "credit")
 INTRO_DEFAULTS = {
     "enabled": False,
-    "mode": "fields",  # fields or custom
+    "mode": "custom",  # legacy field-based settings remain readable
     "duration": 5.0,
     "fields": {
         "title": "Movie Name (2026) Language WEB",
@@ -353,6 +354,9 @@ def get_intro_settings(user_id: int) -> Dict[str, Any]:
     saved = INTRO_SETTINGS.get(str(user_id), {})
     result = json.loads(json.dumps(INTRO_DEFAULTS, ensure_ascii=False))
     if isinstance(saved, dict):
+        # Older partial records inherited the original field-based default.
+        if saved and "mode" not in saved:
+            result["mode"] = "fields"
         for key in ("enabled", "mode", "duration", "custom_text"):
             if key in saved:
                 result[key] = saved[key]
@@ -5443,14 +5447,7 @@ def intro_settings_keyboard(user_id: int) -> InlineKeyboardMarkup:
         [B("🔛 Activate" if not cfg["enabled"] else "⏸ Deactivate", callback_data="intro:toggle")],
         [B("✍️ Editable Structure", callback_data="intro:mode:custom")],
     ]
-    if cfg["mode"] == "fields":
-        rows += [
-            [B("🎬 Movie Or Series Name", callback_data="intro:edit:title"), B("📣 Promo Text", callback_data="intro:edit:promo")],
-            [B("🌐 Website", callback_data="intro:edit:website"), B("✈️ Channel", callback_data="intro:edit:telegram")],
-            [B("✍️ Credit Text", callback_data="intro:edit:credit")],
-        ]
-    else:
-        rows.append([B("✍️ Edit Intro", callback_data="intro:edit:custom")])
+    rows.append([B("✍️ Edit Intro", callback_data="intro:edit:custom")])
     rows += [[B("−1s", callback_data="intro:duration:-1"), B(f"{cfg['duration']:g}s", callback_data="intro:edit:duration"),
               B("+1s", callback_data="intro:duration:1")],
              [B("⏱ Custom Time", callback_data="intro:edit:duration")],
@@ -5471,12 +5468,17 @@ def _intro_ass_events(user_id: int, style: Optional[Dict[str, Any]], clip_len_ms
         text = cfg["custom_text"].strip()
         if not text:
             return []
-        lines = [line.strip() for line in text.splitlines() if line.strip()][:8]
-        text = "\n".join(normalize_sinhala_text(line).replace("{", "").replace("}", "").replace("\\", "") for line in lines)
-        safe_text = convert_html_tags_to_ass(text).replace("\n", r"\N")
-        safe_text = safe_text.replace(r"\fnROUND", f"\fn{WM_FONT_FAMILY}")
-        safe_text = safe_text.replace(r"\fnSINH", f"\fn{ve.style_font_family(style)}")
-        return [rf"Dialogue: 2,0:00:00.00,{ms_to_ass_time(duration_ms)},Default,,0,0,0,,{{\an5\bord3\shad1\fad(250,350)}}{safe_text}"]
+        st = ve.merge_style(style)
+        try:
+            return render_intro_markup(text, int(st["size"]), st["primary"], st["bold"],
+                                       ms_to_ass_time(duration_ms))
+        except ValueError:
+            # Existing backups may contain free-form text or old unsupported tags.
+            # Keep rendering them using the old safe conversion until the user edits them.
+            lines = [line.strip() for line in text.splitlines() if line.strip()][:8]
+            legacy = "\n".join(normalize_sinhala_text(line).replace("{", "").replace("}", "").replace("\\", "") for line in lines)
+            safe_text = convert_html_tags_to_ass(legacy).replace("\n", r"\N")
+            return [rf"Dialogue: 2,0:00:00.00,{ms_to_ass_time(duration_ms)},Default,,0,0,0,,{{\an5\bord3\shad1\fad(250,350)}}{safe_text}"]
 
     fields = cfg["fields"]
     brand = clean_wm_text(intro_brand if intro_brand is not None else get_wm_text(user_id)) or "Sadesha.Sub"
@@ -6882,12 +6884,18 @@ async def callback_handler(client: Client, callback: CallbackQuery):
                 return
             UI_INPUT_PENDING.pop(user_id, None)
             key = data.rsplit(":", 1)[1]
-            if key in INTRO_FIELDS or key in ("custom", "duration"):
+            if key in ("custom", "duration"):
                 INTRO_EDIT_PENDING[user_id] = key
                 prompts = {
-                    "title": "චිත්‍රපටයේ නම යවන්න:", "promo": "ප්‍රචාරණ පෙළ යවන්න (පේළි කිහිපයක් යැවිය හැක):",
-                    "website": "වෙබ් අඩවියේ පෙළ යවන්න:", "telegram": "ටෙලිග්‍රෑම් නාලිකාවේ පෙළ යවන්න:",
-                    "credit": "ගෞරව දැක්වීමේ පෙළ යවන්න:", "custom": "ඔබගේ හැඳින්වීමේ සම්පූර්ණ පෙළ යවන්න. පේළි වෙන් කිරීමට නව පේළි භාවිතා කරන්න:",
+                    "custom": (
+                        "Send your intro as plain text or HTML-like markup (up to 2000 characters, 8 lines).\n"
+                        "Use size 12–160, color #RRGGBB, and line-spacing or br spacing 0–160. "
+                        "Format individual portions with nested span, b, i, u, or s tags. "
+                        "Use `&lt;` and `&amp;` for literal < and &. Example:\n"
+                        '```\n<intro size="48" color="#FFFFFF" line-spacing="20">\n'
+                        '<span size="72" color="#FFCC00">Title</span>\n'
+                        'A <b>special</b> message<br spacing="45"/>Next line\n</intro>\n```'
+                    ),
                     "duration": "හැඳින්වීමේ කාලය තත්පරවලින් යවන්න (තත්පර 1 සිට 30 දක්වා):",
                 }
                 await callback.message.reply_text(prompts[key], reply_markup=input_cancel_keyboard())
@@ -7006,9 +7014,16 @@ async def handle_time_and_process(client: Client, message: Message):
                 await message.reply_text("තත්පර ගණනක් යවන්න. උදාහරණය: 5")
                 return
         elif pending_intro == "custom":
-            cfg["custom_text"] = value[:2000]
-        elif pending_intro in INTRO_FIELDS:
-            cfg["fields"][pending_intro] = value[:500]
+            try:
+                parse_intro_markup(value)
+            except ValueError as exc:
+                INTRO_EDIT_PENDING[user_id] = pending_intro
+                await message.reply_text(f"Invalid intro markup: {exc}. Please fix it or use /cancel.", parse_mode=ParseMode.DISABLED)
+                return
+            cfg["custom_text"] = value
+            cfg["mode"] = "custom"
+        else:
+            return
         save_intro_settings(user_id, cfg)
         await message.reply_text(intro_settings_text(user_id), reply_markup=intro_settings_keyboard(user_id))
         return
