@@ -280,6 +280,14 @@ Status: ✅ Approved
 - ⏱ Videos longer than the user's limit are rejected **before** the download starts.
 - ⚠️ Put your Telegram ID in `ADMIN_IDS`. Without an admin, access control stays **off** so nobody is locked out.
 
+### Telegram bot: approval and personal settings
+
+- Put trusted, comma-separated Telegram user IDs in `ADMIN_IDS`. Only these IDs can change the bot approval switch and grant or revoke bot access. `/permissions on` requires ungranted users to request approval; use `/users` and **Grant bot access** or **Revoke bot access**. `/permissions off` disables this approval gate. Existing credit, video-length and block controls remain separate and continue to apply.
+- `/setwm Your Text` changes the text. `/wmstyle color #RRGGBB`, `/wmstyle position top-right` and `/wmstyle size 40` customize the bot watermark. Positions are `top-left`, `top-center`, `top-right`, `bottom-left`, `bottom-center`, and `bottom-right`; size is 12–120. The style is captured for a job and shared across that job's quality versions.
+- `/exportsettings` sends a JSON backup of your subtitle style, intro and watermark. `/importsettings` asks for that file; `/cancel` stops the import. Backups are strictly validated, cannot contain access or admin settings, and apply only to the sender. Custom font files are not included; the chosen font must already be available to that user.
+- For restarts and redeploys, mount a writable persistent volume and set `BOT_SETTINGS_DIR` to its path. This stores bot approvals, style, intro and watermark settings there and, unless `STICKER_STORE_DIR` is set separately, the separate credit database too. Bot approvals are not included in settings exports or sticker backups. Existing files beside the code are loaded as a migration fallback. With no persistent volume these files can be lost on redeploy. Video library files are stored separately and are retained for up to 12 hours only while their storage survives.
+- Telegram video downloads are serialized to reduce cross-data-center authorization races. This can reduce download speed. A Railway traceback is still needed to establish the cause of any `AUTH_BYTES_INVALID` error; this mitigation is not a guarantee against every authorization failure.
+
 ---
 
 <a id="stickers"></a>
