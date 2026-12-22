@@ -271,7 +271,7 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
         main.WM_SETTINGS['22'] = 'My Brand'
         main.WM_APPEARANCE['22'] = {'color': '#FF0000', 'position': 'top-right', 'size': 50}
         main.INTRO_SETTINGS['22'] = {'enabled': True, 'mode': 'custom', 'duration': 2,
-                                     'custom_text': 'My intro', 'fields': dict(main.INTRO_DEFAULTS['fields'])}
+                                     'custom_text': '<span size="72" color="#FF0000">My intro</span>', 'fields': dict(main.INTRO_DEFAULTS['fields'])}
         photos = []
         async def capture(chat_id, path, **kwargs):
             self.assertFalse(main.ENCODE_SEM.locked(), 'Telegram uploads must not hold an encoding slot')
@@ -285,5 +285,5 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('ui:settings', texts(photos[0][2]))
         self.assertEqual(converter.call_args_list[0].kwargs['watermark_style']['position'], 'top-right')
         self.assertEqual(converter.call_args_list[0].kwargs['watermark_style']['size'], 50)
-        self.assertEqual(converter.call_args_list[1].kwargs['intro_snapshot']['custom_text'], 'My intro')
+        self.assertEqual(converter.call_args_list[1].kwargs['intro_snapshot']['custom_text'], '<span size="72" color="#FF0000">My intro</span>')
         self.assertEqual(sorted(p.name for p in root.iterdir()), ['source.mp4', 'source.srt'])

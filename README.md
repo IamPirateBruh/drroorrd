@@ -290,6 +290,22 @@ Open `/start` and use the inline **Video workspace**, **Settings**, **Tools**, *
 - For restarts and redeploys, mount a writable persistent volume and set `BOT_SETTINGS_DIR` to its path. This stores bot approvals, style, intro and watermark settings there and, unless `STICKER_STORE_DIR` is set separately, the separate credit database too. Bot approvals are not included in settings exports or sticker backups. Existing files beside the code are loaded as a migration fallback. With no persistent volume these files can be lost on redeploy. Video library files are stored separately and are retained for up to 12 hours only while their storage survives.
 - Telegram video downloads are serialized to reduce cross-data-center authorization races. This can reduce download speed. A Railway traceback is still needed to establish the cause of any `AUTH_BYTES_INVALID` error; this mitigation is not a guarantee against every authorization failure.
 
+#### Editable auto intro formatting
+
+In **Settings → Auto Intro**, enable the intro and choose **Edit Intro**. Send plain text or HTML-like markup; an edit automatically selects the editable structure. Existing saved field-based intros continue to render until you switch or edit them, and old version-1 backups remain supported. The removed field controls are no longer editable. The preview and video use the same intro renderer.
+
+```html
+<intro size="48" color="#FFFFFF" line-spacing="20">
+<span size="72" color="#FFCC00">Movie title</span>
+A <b>special</b> message<br spacing="45"/>Next line
+</intro>
+```
+
+- `<intro>` is optional and sets defaults. `<span>` (or `<font>`) can set `size` and/or `color` for part of a line; tags can be nested. `<b>`, `<i>`, `<u>`, and `<s>` style individual portions.
+- Use `size` from 12 to 160 and `color` in `#RRGGBB` form. The size uses the ASS 1920×1080 coordinate space. Without overrides, the subtitle style's size, color and bold setting are used.
+- Newlines and `<br/>` start a new line. `line-spacing` on `<intro>` sets the extra vertical gap between lines; `<br spacing="45"/>` sets the gap after that particular line. Gap values are 0–160 in the same coordinate space. Keep large text and gaps within the frame.
+- Use `&lt;`, `&gt;`, and `&amp;` for literal characters. Up to 2,000 characters and eight lines are accepted; unsupported tags, mismatched tags and invalid values must be corrected before saving. Raw ASS override sequences are not accepted. Send `/cancel` to abandon an edit.
+
 ---
 
 <a id="stickers"></a>
