@@ -1480,7 +1480,7 @@ def parse_srt_cues(path: Path, stats: Optional[Dict[str, int]] = None) -> list:
     content = ""
     for enc in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
         try:
-            content = open(path, "r", encoding=enc).read()
+            content = Path(path).read_text(encoding=enc)
             break
         except UnicodeDecodeError:
             continue

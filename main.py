@@ -895,6 +895,7 @@ def sticker_panel_keyboard() -> InlineKeyboardMarkup:
         [B("🎯 Set stickers", callback_data="stk:wiz")],
         [B("⚙️ Settings", callback_data="stk:set"), B("📦 Backup", callback_data="stk:bk")],
         [B("🗑 Clear all", callback_data="stk:clear")],
+        [B("⬅️ Admin", callback_data="ui:admin")],
     ])
 
 
@@ -2225,9 +2226,18 @@ def style_panel_keyboard() -> InlineKeyboardMarkup:
         [B(f"▰{emoji}", callback_data=f"style:border:{colour}") for emoji, colour in OUTLINE_COLOURS],
         [B(f"{emoji}", callback_data=f"style:color:{colour}") for emoji, colour in STYLE_COLOURS],
         [B("⬆️ Up", callback_data="style:move:up"), B("⬇️ Down", callback_data="style:move:down")],
+        [B("↖", callback_data="style:align:7"), B("⬆", callback_data="style:align:8"), B("↗", callback_data="style:align:9")],
+        [B("↙", callback_data="style:align:1"), B("⬇", callback_data="style:align:2"), B("↘", callback_data="style:align:3")],
         [B("🔁 Top / Bottom", callback_data="style:position"), B("🔠 Bold", callback_data="style:bold")],
+        [B("🎨 Text color", callback_data="ui:style:edit:primary"), B("🎨 Outline color", callback_data="ui:style:edit:outline_c"),
+         B("🎨 Shadow color", callback_data="ui:style:edit:shadow_c")],
+        [B("✏️ Size", callback_data="ui:style:edit:size"), B("✏️ Outline", callback_data="ui:style:edit:outline"),
+         B("✏️ Shadow", callback_data="ui:style:edit:shadow")],
+        [B("✏️ Spacing", callback_data="ui:style:edit:spacing"), B("✏️ Side margin", callback_data="ui:style:edit:margin_h"),
+         B("✏️ Edge margin", callback_data="ui:style:edit:margin_v")],
         [B("👀 Preview", callback_data="style:preview"), B("🔤 Fonts", callback_data="font:manager")],
         [B("↩️ Reset", callback_data="style:reset")],
+        [B("👁 Full preview", callback_data="ui:preview"), B("⬅️ Settings", callback_data="ui:settings")],
     ]
     return InlineKeyboardMarkup(rows)
 
@@ -2269,6 +2279,7 @@ def font_manager_keyboard(user_id: int) -> InlineKeyboardMarkup:
                          InlineKeyboardButton("🗑", callback_data=f"font:delask:{_font_delete_token(user_id, path)}")])
     rows.append([InlineKeyboardButton("🎨 Style", callback_data="style:open"),
                  InlineKeyboardButton("🔄 Refresh", callback_data="font:manager")])
+    rows.append([InlineKeyboardButton("⬅️ Settings", callback_data="ui:settings")])
     return InlineKeyboardMarkup(rows)
 
 async def send_style_preview(client: Client, chat_id: int, user_id: int) -> bool:
@@ -2290,7 +2301,10 @@ async def send_style_preview(client: Client, chat_id: int, user_id: int) -> bool
             ok = await ve.render_font_sample(ve.style_font_family(style), path, style)
         if not ok:
             return False
-        await client.send_photo(chat_id, str(path), caption=sc("🎨 Your subtitle style preview"))
+        await client.send_photo(chat_id, str(path), caption=sc("🎨 Your subtitle style preview"),
+                                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("👁 Full preview", callback_data="ui:preview"),
+                                                                     InlineKeyboardButton("🎨 Style", callback_data="ui:styleopen")],
+                                                                    [InlineKeyboardButton("⬅️ Settings", callback_data="ui:settings")]]))
         return True
     finally:
         _unlink(path)
@@ -2786,21 +2800,25 @@ def lib_menu_text(user_id: int) -> str:
         f"🕒 Kept on server for: **{left}**"
     )
 
-def lib_menu_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("🔥 Hardcode", callback_data="m_hc"),
-         InlineKeyboardButton("🧩 Embed Sub", callback_data="m_embed")],
-        [InlineKeyboardButton("📋 Info", callback_data="m_meta"),
-         InlineKeyboardButton("💬 Subs", callback_data="m_subs"),
-         InlineKeyboardButton("🔊 Audio", callback_data="m_audio")],
-        [InlineKeyboardButton("⏱ Fix Delay", callback_data="dl_open")],
-        [InlineKeyboardButton("⏳ +1 Hour", callback_data="m_ext"),
-         InlineKeyboardButton("🗑 Delete", callback_data="m_del")],
-    ])
+def lib_menu_keyboard(user_id: Optional[int] = None) -> InlineKeyboardMarkup:
+    B = InlineKeyboardButton
+    rows = [
+        [B("🔥 Hardcode", callback_data="m_hc"), B("🧩 Embed Sub", callback_data="m_embed")],
+        [B("📋 Info", callback_data="m_meta"), B("💬 Subs", callback_data="m_subs"), B("🔊 Audio", callback_data="m_audio")],
+        [B("⏱ Fix Delay / Demo", callback_data="dl_open"), B("👁 Preview", callback_data="ui:preview")],
+    ]
+    entry = LIBRARY.get(user_id) if user_id is not None else None
+    if entry and not entry.get("telegram_original"):
+        rows.append([B("⏳ +1 Hour", callback_data="m_ext"), B("🗑 Delete", callback_data="m_del")])
+    else:
+        rows.append([B("🗑 Delete", callback_data="m_del")])
+    rows.append([B("📤 Send video", callback_data="ui:upload:video"), B("📄 Send SRT", callback_data="ui:upload:srt")])
+    rows.append([B("⬅️ Home", callback_data="ui:home")])
+    return InlineKeyboardMarkup(rows)
 
 async def send_lib_menu(client: Client, chat_id: int, user_id: int) -> None:
     if lib_get(user_id):
-        await staged_send(client, chat_id, "menu", lib_menu_text(user_id), lib_menu_keyboard(), os.environ.get("TEXT_TEMP_MENU", "⏳ Loading your menu......"))
+        await staged_send(client, chat_id, "menu", lib_menu_text(user_id), lib_menu_keyboard(user_id), os.environ.get("TEXT_TEMP_MENU", "⏳ Loading your menu......"))
 
 # ---------------- progress helper for simple ffmpeg jobs ----------------
 async def simple_progress(message: Message, title: str, current: float, total: float, start: float,
@@ -4353,7 +4371,7 @@ async def quality_callback(client: Client, callback: CallbackQuery, data: str, u
     action = parts[2]
     if action == "cancel":
         sess.pop("quality_selection", None)
-        await safe_edit(callback.message, "✖ Cancelled.")
+        await safe_edit(callback.message, "✖ Cancelled.", reply_markup=home_keyboard(user_id))
     elif action in ("go", "original"):
         if user_id in JOBS:
             await callback.answer("A job is already running.", show_alert=True)
@@ -4376,7 +4394,8 @@ async def quality_callback(client: Client, callback: CallbackQuery, data: str, u
                 "📝 Send one output name for all selected qualities, or keep the original. "
                 "Only the quality token will change for each file.",
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
-                    "⏭ Keep original name", callback_data=f"qname:skip:{token}")]]))
+                    "⏭ Keep original name", callback_data=f"qname:skip:{token}")],
+                    [InlineKeyboardButton("✖ Cancel", callback_data="ui:cancel")]]))
         else:
             await safe_edit(callback.message, "✅ Starting processing…")
             await start_after_tracks(client, callback.message.chat.id, user_id, sess)
@@ -4504,7 +4523,7 @@ async def tracks_callback(client: Client, callback: CallbackQuery, data: str, us
     tk, info = sess["tk"], lib["info"]
     if data == "tk:x":
         sess.pop("tk", None)
-        await safe_edit(callback.message, "✖ Cancelled.")
+        await safe_edit(callback.message, "✖ Cancelled.", reply_markup=home_keyboard(user_id))
         await callback.answer()
         return
     if data == "tk:go":
@@ -4788,7 +4807,7 @@ async def delay_callback(client: Client, callback: CallbackQuery, data: str, use
             ]))
     elif cmd == "close":
         dl["active"] = False
-        await safe_edit(callback.message, lib_menu_text(user_id), reply_markup=lib_menu_keyboard())
+        await safe_edit(callback.message, lib_menu_text(user_id), reply_markup=lib_menu_keyboard(user_id))
     elif cmd == "srt":
         path = OUTPUT_DIR / f"delayed_{user_id}_{time.time_ns()}.srt"
         shift_srt_file(Path(sess["srt_path"]), path, dl["delay"])
@@ -4833,13 +4852,18 @@ def time_prompt_keyboard(speed: str = DEFAULT_SPEED) -> InlineKeyboardMarkup:
     def lbl(key: str, name: str) -> str:
         return f"{name} ✅" if speed == key else name
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("🎬 Full Video", callback_data="get_full")],
+        [InlineKeyboardButton("🎬 Full Video", callback_data="get_full"),
+         InlineKeyboardButton("✏️ Custom range", callback_data="ui:custom_range")],
+        [InlineKeyboardButton("First 1 min", callback_data="ui:clip:60"),
+         InlineKeyboardButton("First 5 min", callback_data="ui:clip:300"),
+         InlineKeyboardButton("First 10 min", callback_data="ui:clip:600")],
         [InlineKeyboardButton(lbl("fast", "⚡ Fast"), callback_data="speed_fast"),
          InlineKeyboardButton(lbl("balanced", "⚖ Balanced"), callback_data="speed_balanced"),
          InlineKeyboardButton(lbl("best", "💎 Best"), callback_data="speed_best")],
         [InlineKeyboardButton(lbl("auto", "🤖 Auto"), callback_data="speed_auto"),
          InlineKeyboardButton(lbl("hq", "🧪 High Quality"), callback_data="speed_hq"),
          InlineKeyboardButton(lbl("lossless", "♾ Lossless"), callback_data="speed_lossless")],
+        [InlineKeyboardButton("⬅️ Workspace", callback_data="ui:library")],
     ])
 
 def time_prompt_text(header: str, duration: float = 0) -> str:
@@ -4857,38 +4881,219 @@ def time_prompt_text(header: str, duration: float = 0) -> str:
         "♾ **Lossless** — largest file and takes longer."
     )
 
+# Telegram-only navigation state; media uploads and free-form text still require a message.
+UI_INPUT_PENDING: Dict[int, Dict[str, Any]] = {}
+UI_PREVIEWS: set = set()
+UI_PREVIEW_TASKS: Dict[int, asyncio.Task] = {}
+STYLE_INPUT_BOUNDS = {"size": (18, 96, True), "outline": (0, 8, False), "shadow": (0, 8, False),
+                      "spacing": (-2, 8, False), "margin_h": (0, 500, True), "margin_v": (0, 500, True)}
+STYLE_INPUT_COLORS = {"primary", "outline_c", "shadow_c"}
+
+
+def home_keyboard(user_id: int) -> InlineKeyboardMarkup:
+    B = InlineKeyboardButton
+    rows = [
+        [B("🎬 Video workspace", callback_data="ui:library"), B("⚙️ Settings", callback_data="ui:settings")],
+        [B("👁 Generate preview", callback_data="ui:preview"), B("🧰 Tools", callback_data="ui:tools")],
+        [B("👤 My account", callback_data="ui:account"), B("❌ Cancel current action", callback_data="ui:cancel")],
+    ]
+    if is_admin(user_id) or int(user_id) in permission_admin_ids():
+        rows.append([B("🛡 Admin", callback_data="ui:admin")])
+    if WEBAPP_ENABLED and PUBLIC_URL.startswith("https://"):
+        rows.append([B("🚀 Open App", web_app=WebAppInfo(url=f"{PUBLIC_URL}/dashboard"))])
+    return InlineKeyboardMarkup(rows)
+
+
+def settings_keyboard() -> InlineKeyboardMarkup:
+    B = InlineKeyboardButton
+    return InlineKeyboardMarkup([
+        [B("🎨 Subtitle style", callback_data="style:open"), B("🔤 Fonts", callback_data="font:manager")],
+        [B("🏷 Watermark", callback_data="ui:watermark"), B("📝 Automatic intro", callback_data="intro:open")],
+        [B("👁 Generate preview", callback_data="ui:preview"), B("💾 Import / export", callback_data="ui:backup")],
+        [B("⬅️ Home", callback_data="ui:home")],
+    ])
+
+
+def watermark_view(user_id: int) -> Tuple[str, InlineKeyboardMarkup]:
+    cfg = get_bot_watermark(user_id)
+    B = InlineKeyboardButton
+    text = ("🏷 <b>Watermark settings</b>\n\n"
+            f"Text: <code>{htmlmod.escape(cfg['text'])}</code>\n"
+            f"Color: <code>{cfg['color']}</code> • Size: <code>{cfg['size']}</code>\n"
+            f"Position: <code>{cfg['position']}</code>\n\n"
+            "Choose whether to apply the watermark when starting a hardcode.")
+    colors = [("⚪", "FFFFFF"), ("🟡", "FFD400"), ("🔵", "87CEFA"), ("🔴", "FF4444"), ("⚫", "000000")]
+    rows = [
+        [B("✏️ Edit text", callback_data="ui:wm:edit:text"), B("🎨 Custom color", callback_data="ui:wm:edit:color")],
+        [B(("✓" if cfg['color'].upper() == '#' + value else '') + label, callback_data=f"ui:wm:color:{value}")
+         for label, value in colors],
+        [B(("✓ " if cfg['position'] == pos else '') + label, callback_data=f"ui:wm:pos:{pos}")
+         for label, pos in (("↖", "top-left"), ("⬆", "top-center"), ("↗", "top-right"))],
+        [B(("✓ " if cfg['position'] == pos else '') + label, callback_data=f"ui:wm:pos:{pos}")
+         for label, pos in (("↙", "bottom-left"), ("⬇", "bottom-center"), ("↘", "bottom-right"))],
+        [B("➖ Size", callback_data="ui:wm:size:-2"), B(f"{cfg['size']}", callback_data="ui:wm:edit:size"),
+         B("➕ Size", callback_data="ui:wm:size:2")],
+        [B("👁 Preview", callback_data="ui:preview"), B("⬅️ Settings", callback_data="ui:settings")],
+    ]
+    return text, InlineKeyboardMarkup(rows)
+
+
+def tools_keyboard(user_id: int) -> InlineKeyboardMarkup:
+    B = InlineKeyboardButton
+    rows = [[B("🔄 Subtitle sync check", callback_data="ui:sync"), B("⏱ Fix delay / demo", callback_data="dl_open")],
+            [B("📝 Download intro SRT", callback_data="ui:intro_sample"), B("📂 Video workspace", callback_data="ui:library")]]
+    if _bot_admin_ok(user_id):
+        rows.append([B("🧩 Sticker setup", callback_data="stk:menu")])
+    rows.append([B("⬅️ Home", callback_data="ui:home")])
+    return InlineKeyboardMarkup(rows)
+
+
+def admin_keyboard(user_id: int) -> InlineKeyboardMarkup:
+    B = InlineKeyboardButton
+    rows = [[B("👥 Manage users", callback_data="acc:list"), B("🔎 Find user", callback_data="ui:finduser")]]
+    if int(user_id) in permission_admin_ids():
+        state = "ON" if BOT_PERMISSIONS["required"] else "OFF"
+        rows.append([B(f"🔐 Approval: {state} (toggle)", callback_data="ui:permission:toggle")])
+    if _bot_admin_ok(user_id):
+        rows.append([B("🧩 Stickers", callback_data="stk:menu"),
+                     B("🌐 Web App controls", callback_data="ui:webapp")])
+    rows.append([B("⬅️ Home", callback_data="ui:home")])
+    return InlineKeyboardMarkup(rows)
+
+
+def backup_keyboard() -> InlineKeyboardMarkup:
+    B = InlineKeyboardButton
+    return InlineKeyboardMarkup([[B("📤 Export JSON", callback_data="ui:export"), B("📥 Import JSON", callback_data="ui:import")],
+                                 [B("⬅️ Settings", callback_data="ui:settings")]])
+
+
+def input_cancel_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[InlineKeyboardButton("✖ Cancel", callback_data="ui:cancel_input")]])
+
+
+async def generate_bot_preview(client: Client, chat_id: int, user_id: int, status: Optional[Message] = None) -> None:
+    """Render current bot subtitle, watermark and optional intro settings to preview frames."""
+    if user_id in UI_PREVIEWS:
+        if status:
+            await safe_edit(status, "⏳ A preview is already being generated.", reply_markup=home_keyboard(user_id))
+        else:
+            await client.send_message(chat_id, "⏳ A preview is already being generated.")
+        return
+    UI_PREVIEWS.add(user_id)
+    stamp = f"preview_{user_id}_{time.time_ns()}"
+    paths = [OUTPUT_DIR / f"{stamp}.{ext}" for ext in ("srt", "ass", "jpg", "intro.srt", "intro.ass", "intro.jpg")]
+    sample, ass, image, intro_srt, intro_ass, intro_image = paths
+    acquired = False
+    try:
+        try:
+            await asyncio.wait_for(ENCODE_SEM.acquire(), timeout=3)
+            acquired = True
+        except asyncio.TimeoutError:
+            if status:
+                await safe_edit(status, "⏳ Encoding is busy. Please try the preview again shortly.",
+                                reply_markup=home_keyboard(user_id))
+            else:
+                await client.send_message(chat_id, "⏳ Encoding is busy. Please try the preview again shortly.")
+            return
+        lib = lib_get(user_id)
+        sess = USER_DATA.get(user_id) or {}
+        video = Path(lib["path"]) if lib and Path(lib["path"]).is_file() else None
+        srt = Path(sess["srt_path"]) if sess.get("srt_path") and Path(sess["srt_path"]).is_file() else None
+        duration = float((lib or {}).get("info", {}).get("duration") or 0)
+        delay = int(sess.get("delay_ms", 0))
+        style, watermark, intro = dict(ve.get_user_style(user_id)), get_bot_watermark(user_id), get_intro_settings(user_id)
+        if not style.get("font"):
+            style["font"] = SUB_FONT_FAMILY
+        at = max(0, min(duration * .25, max(duration - .1, 0)))
+        if srt and video:
+            cues = ve.parse_srt_cues(srt)
+            shift_secs = delay / 1000
+            valid = [cue for cue in cues if cue["e"] + shift_secs > 0 and
+                     (not duration or cue["s"] + shift_secs < duration)]
+            if valid:
+                cue = min(valid, key=lambda item: abs(item["s"] + shift_secs - duration * .25))
+                at = max(0, (cue["s"] + cue["e"]) / 2 + shift_secs)
+                if duration:
+                    at = min(at, max(duration - .05, 0))
+                shutil.copyfile(srt, sample)
+                offset, shift = int(at * 1000), delay
+            else:
+                srt = None
+        if not srt or not video:
+            sample.write_text("1\n00:00:00,000 --> 00:00:05,000\n" + "\n".join(ve.FONT_SAMPLE_LINES) + "\n", encoding="utf-8")
+            offset, shift = 0, 0
+        disabled_intro = dict(intro, enabled=False)
+        convert_srt_to_ass(sample, ass, watermark_text=watermark['text'], offset_ms=offset,
+                           shift_ms=shift, style=style, intro_user_id=user_id,
+                           intro_snapshot=disabled_intro, watermark_style=watermark)
+        def vf(path):
+            a = str(path.resolve()).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+            f = str(FONTS_DIR.resolve()).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+            return f"ass='{a}':fontsdir='{f}':shaping=complex,scale=1280:-2"
+        src = (["-ss", f"{at:.3f}", "-i", str(video)] if video else
+               ["-f", "lavfi", "-i", "color=c=0x25364b:s=1280x720:r=2:d=3"])
+        rc, _, err = await ve._capture(["ffmpeg", "-y", "-hide_banner", "-nostdin", "-loglevel", "error", *src,
+                                        "-vf", vf(ass), "-frames:v", "1", "-q:v", "2", str(image)], 30)
+        if rc != 0 or not image.is_file() or not image.stat().st_size:
+            raise RuntimeError(f"FFmpeg could not render the preview: {err[-250:]}")
+        preview_kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Preview again", callback_data="ui:preview"),
+                                             InlineKeyboardButton("⚙️ Settings", callback_data="ui:settings")],
+                                            [InlineKeyboardButton("🎬 Make video demo", callback_data="ui:demo"),
+                                             InlineKeyboardButton("⬅️ Home", callback_data="ui:home")]])
+        intro_ok = False
+        if intro.get("enabled"):
+            intro_srt.write_text("", encoding="utf-8")
+            convert_srt_to_ass(intro_srt, intro_ass, watermark_text=watermark['text'], style=style,
+                               intro_user_id=user_id, intro_snapshot=intro, watermark_style=watermark)
+            source = (["-i", str(video)] if video else ["-f", "lavfi", "-i", "color=c=0x25364b:s=1280x720:r=5:d=3"])
+            t = min(1.0, max(duration - .1, 0)) if video and duration else 1.0
+            rc, _, err = await ve._capture(["ffmpeg", "-y", "-hide_banner", "-nostdin", "-loglevel", "error", *source,
+                                            "-vf", vf(intro_ass), "-ss", f"{t:.3f}", "-frames:v", "1", "-q:v", "2", str(intro_image)], 30)
+            intro_ok = rc == 0 and intro_image.is_file() and intro_image.stat().st_size > 0
+        # Uploading must not occupy an FFmpeg encoding slot.
+        ENCODE_SEM.release()
+        acquired = False
+        await client.send_photo(chat_id, str(image), caption=sc(
+            "Subtitle and watermark preview. " + ("Uses your video and subtitles." if srt and video else "Uses sample content where needed.") +
+            " Watermark is shown for preview; enable it when starting a hardcode."), reply_markup=preview_kb)
+        if intro.get("enabled"):
+            if intro_ok:
+                await client.send_photo(chat_id, str(intro_image), caption=sc("Intro preview at the beginning of the output."), reply_markup=preview_kb)
+            else:
+                await client.send_message(chat_id, "⚠️ Subtitle preview was sent, but the intro frame could not be rendered.")
+        if status:
+            await safe_edit(status, "✅ Preview ready.", reply_markup=preview_kb)
+    except Exception as exc:
+        logger.warning("Preview failed for %s: %s", user_id, exc, exc_info=True)
+        if status:
+            await safe_edit(status, "⚠️ Could not generate a preview. Check FFmpeg/libass and try again.",
+                            reply_markup=home_keyboard(user_id))
+        else:
+            await client.send_message(chat_id, "⚠️ Could not generate a preview. Check FFmpeg/libass and try again.")
+    finally:
+        if acquired:
+            ENCODE_SEM.release()
+        for path in paths:
+            _unlink(path)
+        UI_PREVIEWS.discard(user_id)
+
+
 @bot.on_message(filters.command("start") & filters.private)
 async def start_handler(client: Client, message: Message):
+    cancel_ui_input(message.from_user.id)
     webapp_on = WEBAPP_ENABLED and PUBLIC_URL.startswith("https://")
     register_webapp_chat(message.chat.id)
     welcome_text = (
-        "🎬 **Video Control Panel**\n"
-        "_Your video and Sinhala subtitle work in one place._\n\n"
-        "**Get started**\n"
-        f"• Send the `.srt` subtitle and the video here{', or upload from the Web App below' if webapp_on else ''}.\n"
-        "• Choose 🔥 Hardcode or 🧩 Embed, then pick the audio / subtitle tracks.\n"
-        "• While it encodes you can name the output file; the extension is kept.\n\n"
-        "**More tools**\n"
-        "📋 Info  •  💬 Subs  •  🔊 Audio  •  ⏱ Fix Delay / Demo\n"
-        "🎨 `/style` — subtitle look and preview\n"
-        "🔤 `/fonts` — upload, list and delete your fonts\n"
-        "🧩 `/stickers` — save your own bot stickers\n"
-        "🔄 `/sync` — English / Sinhala subtitle timing report\n"
-        "🏷 `/setwm name` and `/wmstyle` — watermark  •  📝 `/introsettings` — automatic intro\n"
-        "💾 `/exportsettings` / `/importsettings` — back up or restore settings\n"
-        "❌ `/cancel` — stop the running job\n\n"
+        "🎬 **Video Control Panel**\n\n"
+        "Use the buttons below to manage your video, settings and tools.\n"
+        "Send a video and an `.srt` file to start processing; text and files are only needed when a button asks for them.\n\n"
+        "👁 Preview your subtitle, watermark and intro settings before encoding.\n"
         "🕒 Videos sent to the bot are kept for up to 12 hours.\n"
         f"🏷 Watermark: `{get_wm_text(message.from_user.id)}`"
     )
     if not webapp_on:
         welcome_text += "\n\nℹ️ The Web App is currently off."
-    rows = []
-    if webapp_on:
-        rows.append([InlineKeyboardButton("🚀 Open App", web_app=WebAppInfo(url=f"{PUBLIC_URL}/dashboard"))])
-    rows.append([InlineKeyboardButton("🎨 Style", callback_data="style:open"),
-                 InlineKeyboardButton("🔤 Fonts", callback_data="font:manager")])
-    rows.append([InlineKeyboardButton("📝 Automatic Intro", callback_data="intro:open")])
-    await staged_send(client, message.chat.id, "welcome", welcome_text, InlineKeyboardMarkup(rows),
+    await staged_send(client, message.chat.id, "welcome", welcome_text, home_keyboard(message.from_user.id),
                       os.environ.get("TEXT_TEMP_START", "⏳ System starting......"))
     try:
         await client.set_chat_menu_button(chat_id=message.chat.id, menu_button=current_webapp_menu_button())
@@ -5208,7 +5413,7 @@ async def receive_settings_import(client: Client, message: Message) -> None:
         await message.reply_text("⚠️ Settings import failed. No changes were confirmed.")
         return
     SETTINGS_IMPORT_PENDING.discard(uid)
-    await message.reply_text("✅ Your subtitle, intro and watermark settings were imported.")
+    await message.reply_text("✅ Your subtitle, intro and watermark settings were imported.", reply_markup=backup_keyboard())
 
 
 @bot.on_message(filters.command("style") & filters.private)
@@ -5246,7 +5451,10 @@ def intro_settings_keyboard(user_id: int) -> InlineKeyboardMarkup:
         ]
     else:
         rows.append([B("✍️ Edit Intro", callback_data="intro:edit:custom")])
-    rows += [[B("⏱ Edit Time", callback_data="intro:edit:duration")]]
+    rows += [[B("−1s", callback_data="intro:duration:-1"), B(f"{cfg['duration']:g}s", callback_data="intro:edit:duration"),
+              B("+1s", callback_data="intro:duration:1")],
+             [B("⏱ Custom Time", callback_data="intro:edit:duration")],
+             [B("👁 Preview", callback_data="ui:preview"), B("⬅️ Settings", callback_data="ui:settings")]]
     return InlineKeyboardMarkup(rows)
 
 def _intro_ass_events(user_id: int, style: Optional[Dict[str, Any]], clip_len_ms: Optional[int],
@@ -5381,6 +5589,13 @@ async def setfont_handler(client: Client, message: Message):
 @bot.on_message(filters.command("cancel") & filters.private)
 async def cancel_handler(client: Client, message: Message):
     user_id = message.from_user.id
+    preview_task = UI_PREVIEW_TASKS.pop(user_id, None)
+    if preview_task:
+        preview_task.cancel()
+    if user_id in UI_INPUT_PENDING or user_id in INTRO_EDIT_PENDING:
+        cancel_ui_input(user_id)
+        await message.reply_text("❌ Entry cancelled.", reply_markup=home_keyboard(user_id))
+        return
     if user_id in SETTINGS_IMPORT_PENDING:
         SETTINGS_IMPORT_PENDING.discard(user_id)
         await message.reply_text("❌ Settings import cancelled.")
@@ -5401,14 +5616,15 @@ async def cancel_handler(client: Client, message: Message):
             return
         if sess:
             sess.pop("pending", None)
-        await message.reply_text("ℹ️ **No job is running.**")
+        await message.reply_text("❌ Preview cancelled." if preview_task else "ℹ️ **No job is running.**",
+                                 reply_markup=home_keyboard(user_id))
 
 @bot.on_message(filters.command("menu") & filters.private)
 async def menu_handler(client: Client, message: Message):
     if lib_get(message.from_user.id):
         await send_lib_menu(client, message.chat.id, message.from_user.id)
     else:
-        await staged_send(client, message.chat.id, "menu", "📂 **No file is ready.** Send a video first.", None,
+        await staged_send(client, message.chat.id, "menu", "📂 **No file is ready.** Send a video first.", home_keyboard(message.from_user.id),
                           os.environ.get("TEXT_TEMP_MENU", "⏳ Loading your menu......"))
 
 @bot.on_message(filters.command("delete") & filters.private)
@@ -5834,7 +6050,9 @@ def card_keyboard(user_id: int) -> InlineKeyboardMarkup:
         [B("💳 Approve credits", callback_data=f"acc:ap:{user_id}")],
         [B("🔓 Unblock" if u["blocked"] else "⛔ Block", callback_data=f"acc:bl:{user_id}")],
         [B("🔄 Reset free", callback_data=f"acc:rf:{user_id}"), B("🗑 Zero credits", callback_data=f"acc:zc:{user_id}")],
+        [B("✏️ Custom credit change", callback_data=f"ui:credit:{user_id}")],
         [B("🔃 Refresh", callback_data=f"acc:card:{user_id}"), B("📋 Users", callback_data="acc:list")],
+        [B("⬅️ Admin", callback_data="ui:admin")],
     ])
 
 
@@ -5847,17 +6065,24 @@ async def notify_user(client: Client, user_id: int, text: str) -> None:
 
 def users_list_markup() -> Tuple[str, InlineKeyboardMarkup]:
     users = ACCESS_DB.get("users", {})
-    ordered = sorted(users.items(), key=lambda kv: (-(kv[1].get("requested", 0) if not kv[1].get("approved") else 0),
+    def waiting(uid, record):
+        granted = BOT_PERMISSIONS["grants"].get(str(uid), False) if BOT_PERMISSIONS["required"] else record.get("approved")
+        return bool(record.get("requested") and not granted and not record.get("blocked"))
+    ordered = sorted(users.items(), key=lambda kv: (-(kv[1].get("requested", 0) if waiting(kv[0], kv[1]) else 0),
                                                     -kv[1].get("joined", 0)))[:20]
     if not ordered:
-        return "📋 **Users**\n\nNo users yet.", InlineKeyboardMarkup([[InlineKeyboardButton("🔃 Refresh", callback_data="acc:list")]])
+        return "📋 **Users**\n\nNo users yet.", InlineKeyboardMarkup([
+            [InlineKeyboardButton("🔃 Refresh", callback_data="acc:list"), InlineKeyboardButton("🔎 Find user", callback_data="ui:finduser")],
+            [InlineKeyboardButton("⬅️ Admin", callback_data="ui:admin")]])
     lines, rows = ["📋 **Users** (waiting requests first)", ""], []
     for n, (uid, u) in enumerate(ordered, 1):
-        pending = u.get("requested") and not u.get("approved") and not u.get("blocked")
+        pending = waiting(uid, u)
         lines.append(f"{n}. {'📨 ' if pending else ''}{u.get('name') or 'Unknown'} • `{uid}` • 💳{u.get('credits', 0)}")
         rows.append([InlineKeyboardButton(f"{n}. {(u.get('name') or 'Unknown')[:16]} 💳{u.get('credits', 0)}",
                                           callback_data=f"acc:card:{uid}")])
-    rows.append([InlineKeyboardButton("🔃 Refresh", callback_data="acc:list")])
+    rows.append([InlineKeyboardButton("🔃 Refresh", callback_data="acc:list"),
+                 InlineKeyboardButton("🔎 Find user", callback_data="ui:finduser")])
+    rows.append([InlineKeyboardButton("⬅️ Admin", callback_data="ui:admin")])
     return "\n".join(lines), InlineKeyboardMarkup(rows)
 
 
@@ -6148,7 +6373,8 @@ async def show_watermark_prompt(client: Client, chat_id: int, user_id: int) -> N
     kbd = InlineKeyboardMarkup([[
         InlineKeyboardButton("✨ With Watermark", callback_data="wm_yes"),
         InlineKeyboardButton("❌ No Watermark", callback_data="wm_no"),
-    ]])
+    ], [InlineKeyboardButton("⚙️ Watermark settings", callback_data="ui:wmjob"),
+        InlineKeyboardButton("👁 Preview", callback_data="ui:preview")]])
     await client.send_message(
         chat_id,
         f"🏷 **Add the `{wm_text}` watermark to the video?**\n"
@@ -6173,10 +6399,13 @@ async def library_callback(client: Client, callback: CallbackQuery, data: str, u
     sess = USER_DATA.get(user_id) or {}
 
     if data == "m_back":
-        await safe_edit(callback.message, lib_menu_text(user_id), reply_markup=lib_menu_keyboard())
+        await safe_edit(callback.message, lib_menu_text(user_id), reply_markup=lib_menu_keyboard(user_id))
     elif data == "m_ext":
+        if lib.get("telegram_original"):
+            await callback.answer("Bot uploads expire at most 12 hours after receipt.", show_alert=True)
+            return
         lib["expires"] += 3600
-        await safe_edit(callback.message, lib_menu_text(user_id), reply_markup=lib_menu_keyboard())
+        await safe_edit(callback.message, lib_menu_text(user_id), reply_markup=lib_menu_keyboard(user_id))
         await callback.answer("⏳ 1 hour added", show_alert=False)
         return
     elif data == "m_meta":
@@ -6227,7 +6456,7 @@ async def library_callback(client: Client, callback: CallbackQuery, data: str, u
             await callback.answer("⏳ A job is running. Send /cancel first.", show_alert=True)
             return
         lib_remove(user_id)
-        await safe_edit(callback.message, "🗑 **Your video / file is successfully deleted.**")
+        await safe_edit(callback.message, "🗑 **Your video / file is successfully deleted.**", reply_markup=home_keyboard(user_id))
     elif data.startswith(("xs:", "xa:")):
         kind, n = data[:2], int(data.split(":")[1])
         job = begin_job(user_id, "extract")
@@ -6236,6 +6465,357 @@ async def library_callback(client: Client, callback: CallbackQuery, data: str, u
             return
         spawn(extract_job(client, chat_id, user_id, kind, n, job))
     await callback.answer()
+
+def ui_has_other_text_prompt(user_id: int) -> bool:
+    sess = USER_DATA.get(user_id) or {}
+    pre = PRENAME_REQUESTS.get(USER_PRENAME.get(user_id))
+    return bool(sess.get("quality_name_pending") or (pre and pre.get("accepting")) or
+                USER_PENDING_RENAME.get(user_id) or INTRO_EDIT_PENDING.get(user_id) or
+                user_id in SETTINGS_IMPORT_PENDING)
+
+
+def cancel_ui_input(user_id: int) -> None:
+    UI_INPUT_PENDING.pop(user_id, None)
+    INTRO_EDIT_PENDING.pop(user_id, None)
+    SETTINGS_IMPORT_PENDING.discard(user_id)
+
+
+async def ui_show(client: Client, message: Message, text: str, **kwargs) -> None:
+    """Media captions cannot be edited as text; open a new text panel instead."""
+    if getattr(message, "text", True) is None:
+        await client.send_message(message.chat.id, text, **kwargs)
+    else:
+        await safe_edit(message, text, **kwargs)
+
+
+async def inline_navigation(client: Client, callback: CallbackQuery, data: str, uid: int) -> None:
+    global WEBAPP_ENABLED
+    msg, chat = callback.message, callback.message.chat.id
+    nav = {"ui:home", "ui:library", "ui:settings", "ui:watermark", "ui:tools", "ui:admin", "ui:account", "ui:backup"}
+    if data in nav:
+        cancel_ui_input(uid)
+    if data == "ui:home":
+        await ui_show(client, msg, "🎬 **Video Control Panel**\nChoose an area below. Send a video or subtitle whenever you are ready.",
+                        reply_markup=home_keyboard(uid))
+    elif data == "ui:library":
+        if lib_get(uid):
+            await ui_show(client, msg, lib_menu_text(uid), reply_markup=lib_menu_keyboard(uid))
+        else:
+            kb = InlineKeyboardMarkup([[InlineKeyboardButton("📤 Send video", callback_data="ui:upload:video"),
+                                        InlineKeyboardButton("📄 Send SRT", callback_data="ui:upload:srt")],
+                                       [InlineKeyboardButton("⬅️ Home", callback_data="ui:home")]])
+            await ui_show(client, msg, "📂 **No video is ready.** Send a video and an SRT subtitle to start.", reply_markup=kb)
+    elif data == "ui:settings":
+        await ui_show(client, msg, "⚙️ **Settings**\nYour subtitle, intro and watermark settings are personal.", reply_markup=settings_keyboard())
+    elif data == "ui:styleopen":
+        cancel_ui_input(uid)
+        await ui_show(client, msg, style_panel_text(uid), reply_markup=style_panel_keyboard())
+    elif data == "ui:watermark":
+        text, kb = watermark_view(uid)
+        await ui_show(client, msg, text, reply_markup=kb, parse_mode=ParseMode.HTML)
+    elif data == "ui:wmjob":
+        text, kb = watermark_view(uid)
+        await client.send_message(chat, text, reply_markup=kb, parse_mode=ParseMode.HTML)
+    elif data == "ui:tools":
+        await ui_show(client, msg, "🧰 **Tools**\nChoose a tool below.", reply_markup=tools_keyboard(uid))
+    elif data == "ui:admin":
+        if not is_admin(uid) and int(uid) not in permission_admin_ids():
+            await callback.answer("Admin only.", show_alert=True)
+            return
+        await ui_show(client, msg, "🛡 **Admin controls**", reply_markup=admin_keyboard(uid))
+    elif data == "ui:account":
+        rows = []
+        if access_active() or BOT_PERMISSIONS["required"]:
+            rows.append([InlineKeyboardButton("📨 Request access", callback_data="acc:req")])
+        rows.append([InlineKeyboardButton("⬅️ Home", callback_data="ui:home")])
+        await ui_show(client, msg, user_account_text(uid), reply_markup=InlineKeyboardMarkup(rows))
+    elif data == "ui:backup":
+        await ui_show(client, msg, "💾 **Settings backup**\nExport or import your subtitle, intro and watermark settings. "
+                        "Permissions and security data are never imported.", reply_markup=backup_keyboard())
+    elif data.startswith("ui:upload:"):
+        cancel_ui_input(uid)
+        kind = data.rsplit(":", 1)[-1]
+        if kind not in ("video", "srt"):
+            await callback.answer("Invalid upload type.", show_alert=True)
+            return
+        await ui_show(client, msg, "📤 Send your video file in this chat." if kind == "video" else
+                        "📄 Send your `.srt` subtitle file in this chat.",
+                        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Workspace", callback_data="ui:library")]]))
+    elif data == "ui:custom_range" or data.startswith("ui:clip:"):
+        lib, sess = lib_get(uid), USER_DATA.get(uid)
+        if not lib or not sess or not sess.get("srt_path"):
+            await callback.answer("Send the video and subtitle first.", show_alert=True)
+            return
+        if uid in JOBS:
+            await callback.answer("A job is already running.", show_alert=True)
+            return
+        if data == "ui:custom_range":
+            await ui_show(client, msg, time_prompt_text("✏️ **Enter a custom time range.**", lib["info"].get("duration", 0)),
+                            reply_markup=time_prompt_keyboard(sess.get("speed", DEFAULT_SPEED)))
+        else:
+            raw = data.rsplit(":", 1)[-1]
+            if raw not in ("60", "300", "600"):
+                await callback.answer("Invalid clip length.", show_alert=True)
+                return
+            await callback.answer()
+            await ask_tracks(client, chat, uid, {"type": "hardcode", "start": 0, "end": int(raw)}, message=msg)
+            return
+    elif data == "ui:preview":
+        if uid in UI_PREVIEWS or uid in UI_PREVIEW_TASKS:
+            await callback.answer("A preview is already being generated.", show_alert=True)
+            return
+        await callback.answer("Generating preview…")
+        status = await client.send_message(chat, "👁 Generating preview…", reply_markup=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("✖ Cancel preview", callback_data="ui:cancel_preview")]]))
+        task = asyncio.create_task(generate_bot_preview(client, chat, uid, status))
+        UI_PREVIEW_TASKS[uid] = task
+        BACKGROUND_TASKS.add(task)
+        def finished(done):
+            BACKGROUND_TASKS.discard(done)
+            if UI_PREVIEW_TASKS.get(uid) is done:
+                UI_PREVIEW_TASKS.pop(uid, None)
+        task.add_done_callback(finished)
+        return
+    elif data == "ui:cancel_preview":
+        task = UI_PREVIEW_TASKS.pop(uid, None)
+        if task:
+            task.cancel()
+        await ui_show(client, msg, "✖ Preview cancelled.", reply_markup=home_keyboard(uid))
+    elif data.startswith("ui:style:edit:"):
+        field = data.rsplit(":", 1)[-1]
+        if field not in STYLE_INPUT_BOUNDS and field not in STYLE_INPUT_COLORS:
+            await callback.answer("Invalid subtitle setting.", show_alert=True)
+            return
+        if ui_has_other_text_prompt(uid):
+            await callback.answer("Finish or cancel the current text entry first.", show_alert=True)
+            return
+        UI_INPUT_PENDING[uid] = {"kind": "style", "field": field}
+        if field in STYLE_INPUT_COLORS:
+            prompt = "Send a color as #RRGGBB, for example #FFFFFF."
+        else:
+            low, high, integer = STYLE_INPUT_BOUNDS[field]
+            prompt = f"Send a {'whole number' if integer else 'number'} from {low} to {high}."
+        await ui_show(client, msg, "✏️ " + prompt, reply_markup=input_cancel_keyboard())
+    elif data.startswith("ui:wm:"):
+        parts = data.split(":")
+        action = parts[2] if len(parts) > 2 else ""
+        cfg = get_bot_watermark(uid)
+        if action == "edit" and len(parts) == 4 and parts[3] in ("text", "color", "size"):
+            if ui_has_other_text_prompt(uid):
+                await callback.answer("Finish or cancel the current text entry first.", show_alert=True)
+                return
+            UI_INPUT_PENDING[uid] = {"kind": "watermark", "field": parts[3]}
+            prompt = {"text": "Send the watermark text (up to 40 characters).",
+                      "color": "Send a color as #RRGGBB, for example #87CEFA.",
+                      "size": "Send a size from 12 to 120."}[parts[3]]
+            await ui_show(client, msg, "✏️ " + prompt, reply_markup=input_cancel_keyboard())
+            await callback.answer()
+            return
+        UI_INPUT_PENDING.pop(uid, None)
+        try:
+            if action == "color" and len(parts) == 4 and re.fullmatch(r"[0-9A-Fa-f]{6}", parts[3]):
+                cfg["color"] = "#" + parts[3]
+            elif action == "pos" and len(parts) == 4 and parts[3] in POSITIONS:
+                cfg["position"] = parts[3]
+            elif action == "size" and len(parts) == 4 and parts[3] in ("-2", "2"):
+                cfg["size"] = max(12, min(120, cfg["size"] + int(parts[3])))
+            else:
+                raise ValueError("Invalid watermark control")
+            save_bot_watermark(uid, cfg)
+        except (ValueError, OSError) as exc:
+            await callback.answer(f"Could not save: {str(exc)[:100]}", show_alert=True)
+            return
+        text, kb = watermark_view(uid)
+        await ui_show(client, msg, text, reply_markup=kb, parse_mode=ParseMode.HTML)
+    elif data == "ui:permission:toggle":
+        if int(uid) not in permission_admin_ids():
+            await callback.answer("Only ADMIN_IDS may change bot approval.", show_alert=True)
+            return
+        try:
+            save_bot_permissions({"required": not BOT_PERMISSIONS["required"], "grants": dict(BOT_PERMISSIONS["grants"])})
+        except OSError:
+            await callback.answer("Could not save permission settings.", show_alert=True)
+            return
+        await ui_show(client, msg, "🛡 **Admin controls**\nApproval is " + ("ON" if BOT_PERMISSIONS["required"] else "OFF") + ".",
+                        reply_markup=admin_keyboard(uid))
+    elif data in ("ui:finduser",) or data.startswith("ui:credit:"):
+        if not is_admin(uid):
+            await callback.answer("Admin only.", show_alert=True)
+            return
+        if ui_has_other_text_prompt(uid):
+            await callback.answer("Finish or cancel the current text entry first.", show_alert=True)
+            return
+        if data == "ui:finduser":
+            UI_INPUT_PENDING[uid] = {"kind": "finduser"}
+            prompt = "Send the numeric Telegram user ID."
+        else:
+            raw = data.rsplit(":", 1)[-1]
+            if not raw.isdigit() or not 0 < len(raw) <= 19 or int(raw) == 0:
+                await callback.answer("Invalid user ID.", show_alert=True)
+                return
+            UI_INPUT_PENDING[uid] = {"kind": "credit", "target": int(raw)}
+            prompt = "Send a whole-number credit change, for example 5 or -2."
+        await ui_show(client, msg, prompt, reply_markup=input_cancel_keyboard())
+    elif data == "ui:export":
+        await callback.answer("Preparing your settings backup…")
+        try:
+            payload = io.BytesIO(json.dumps(export_bot_settings(uid), ensure_ascii=False, indent=2).encode("utf-8"))
+            payload.name = "bot-settings.json"
+            await client.send_document(chat, payload, caption="Your subtitle, intro and watermark settings.", reply_markup=backup_keyboard())
+        except Exception:
+            logger.exception("Settings export failed for %s", uid)
+            await client.send_message(chat, "⚠️ Could not export your settings.", reply_markup=backup_keyboard())
+        return
+    elif data == "ui:import":
+        if ui_has_other_text_prompt(uid):
+            await callback.answer("Finish or cancel the current text entry first.", show_alert=True)
+            return
+        UI_INPUT_PENDING.pop(uid, None)
+        SETTINGS_IMPORT_PENDING.add(uid)
+        await ui_show(client, msg, "📥 Send your exported settings JSON (maximum 64 KB).", reply_markup=input_cancel_keyboard())
+    elif data == "ui:demo":
+        await callback.answer()
+        panel = await client.send_message(chat, "⏱ Opening the demo and delay controls…")
+        await dl_open(client, panel, uid)
+        return
+    elif data == "ui:sync":
+        if uid in JOBS:
+            await callback.answer("A job is already running.", show_alert=True)
+            return
+        old = SYNC_WAIT.pop(uid, None)
+        if old:
+            _unlink(old.get("en_path"))
+        SYNC_WAIT[uid] = {"stage": "en"}
+        await ui_show(client, msg, "🔄 **Subtitle sync check**\nSend the English SRT first, then the Sinhala SRT.",
+                        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("✖ Cancel", callback_data="sync_cancel")]]))
+    elif data == "ui:intro_sample":
+        await callback.answer("Preparing intro SRT…")
+        path = OUTPUT_DIR / f"intro_{uid}_{time.time_ns()}.srt"
+        try:
+            duration = max(5.0, get_intro_settings(uid)["duration"])
+            path.write_text(build_intro_srt(get_wm_text(uid), duration), encoding="utf-8")
+            await client.send_document(chat, str(path), file_name="intro_snippet.srt",
+                                       caption="Sample intro SRT. Edit its text before adding it to your subtitles.",
+                                       reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Tools", callback_data="ui:tools")]]))
+        finally:
+            _unlink(path)
+        return
+    elif data in ("ui:webapp", "ui:webapp:toggle"):
+        if not is_admin(uid) or not _bot_admin_ok(uid):
+            await callback.answer("Admin only.", show_alert=True)
+            return
+        if data.endswith(":toggle"):
+            WEBAPP_ENABLED = not WEBAPP_ENABLED
+            register_webapp_chat(chat)
+            save_webapp_control()
+            await sync_webapp_menu_buttons(client)
+        label = "ON" if WEBAPP_ENABLED else "OFF"
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("Turn off" if WEBAPP_ENABLED else "Turn on", callback_data="ui:webapp:toggle")],
+                                   [InlineKeyboardButton("⬅️ Admin", callback_data="ui:admin")]])
+        await ui_show(client, msg, f"🌐 Web App: **{label}**. A public HTTPS URL is required when enabled.", reply_markup=kb)
+    elif data in ("ui:cancel", "ui:cancel_input"):
+        cancel_ui_input(uid)
+        if data == "ui:cancel":
+            preview_task = UI_PREVIEW_TASKS.pop(uid, None)
+            if preview_task:
+                preview_task.cancel()
+            pending = SYNC_WAIT.pop(uid, None)
+            if pending:
+                _unlink(pending.get("en_path"))
+            USER_PENDING_RENAME.pop(uid, None)
+            sess = USER_DATA.get(uid) or {}
+            sess.pop("quality_name_pending", None)
+            sess.pop("quality_selection", None)
+            sess.pop("pending", None)
+            if request_cancel(uid):
+                await callback.answer("Stopping the running job…")
+                return
+        if telegram_permission_allowed(uid):
+            await ui_show(client, msg, "✖ Current entry cancelled.", reply_markup=home_keyboard(uid))
+        else:
+            await ui_show(client, msg, "🔒 Bot access requires admin approval.", reply_markup=request_keyboard())
+    else:
+        await callback.answer("This button is no longer available.", show_alert=True)
+        return
+    await callback.answer()
+
+
+async def handle_ui_input(client: Client, message: Message) -> bool:
+    uid = message.from_user.id
+    pending = UI_INPUT_PENDING.get(uid)
+    if not pending:
+        return False
+    value = (message.text or "").strip()
+    kind = pending.get("kind")
+    try:
+        if kind == "watermark":
+            cfg = get_bot_watermark(uid)
+            field = pending["field"]
+            if field == "text":
+                cleaned = clean_wm_text(value)
+                if not cleaned or len(value) > 40 or cleaned != value or re.search(r"[\x00-\x1f]", value):
+                    raise ValueError("Use 1–40 characters without braces, backslashes or control characters.")
+                updated = dict(WM_SETTINGS)
+                updated[str(uid)] = value
+                atomic_json_write(WM_FILE, updated)
+                WM_SETTINGS.clear(); WM_SETTINGS.update(updated)
+            else:
+                if field == "color": cfg["color"] = value
+                elif field == "size": cfg["size"] = int(value)
+                else: raise ValueError("Invalid setting")
+                save_bot_watermark(uid, cfg)
+            UI_INPUT_PENDING.pop(uid, None)
+            text, kb = watermark_view(uid)
+            await message.reply_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        elif kind == "style":
+            field = pending["field"]
+            style = ve.get_user_style(uid)
+            if field in STYLE_INPUT_COLORS:
+                if not re.fullmatch(r"#[0-9a-fA-F]{6}", value):
+                    raise ValueError("Use a color in #RRGGBB format.")
+                style[field] = value.upper()
+            elif field in STYLE_INPUT_BOUNDS:
+                low, high, integer = STYLE_INPUT_BOUNDS[field]
+                number = int(value) if integer else float(value)
+                if not math.isfinite(number) or not low <= number <= high:
+                    raise ValueError(f"Use a number from {low} to {high}.")
+                style[field] = number
+            else:
+                raise ValueError("Invalid setting")
+            ve.save_user_style(uid, style)
+            UI_INPUT_PENDING.pop(uid, None)
+            await message.reply_text(style_panel_text(uid), reply_markup=style_panel_keyboard())
+        elif kind in ("finduser", "credit"):
+            if not is_admin(uid):
+                UI_INPUT_PENDING.pop(uid, None)
+                await message.reply_text("⛔ Admin only.")
+                return True
+            if kind == "finduser":
+                if not value.isdigit() or len(value) > 19 or int(value) == 0:
+                    raise ValueError("Send a positive numeric Telegram user ID.")
+                target = int(value)
+            else:
+                if not re.fullmatch(r"[+-]?\d{1,8}", value):
+                    raise ValueError("Send a whole-number credit change.")
+                target, delta = pending["target"], int(value)
+                user = _acc(target)
+                old = dict(user)
+                user["credits"] = max(0, user["credits"] + delta)
+                if delta > 0:
+                    user["approved"], user["blocked"] = True, False
+                if not touch_access():
+                    user.clear(); user.update(old)
+                    raise OSError("Could not save credit change.")
+                await notify_user(client, target, f"💳 Your credits are now **{user['credits']}**.")
+            UI_INPUT_PENDING.pop(uid, None)
+            await message.reply_text(card_text(target), reply_markup=card_keyboard(target))
+        else:
+            UI_INPUT_PENDING.pop(uid, None)
+            await message.reply_text("⚠️ Entry expired.")
+    except (ValueError, TypeError, OSError) as exc:
+        await message.reply_text(f"⚠️ {str(exc)[:160]} Try again, or cancel.", reply_markup=input_cancel_keyboard())
+    return True
+
 
 @bot.on_callback_query()
 async def callback_handler(client: Client, callback: CallbackQuery):
@@ -6249,8 +6829,18 @@ async def callback_handler(client: Client, callback: CallbackQuery):
             logger.error(f"Access action failed: {e}", exc_info=True)
             await callback.answer("Could not complete the action.", show_alert=True)
         return
-    if not telegram_permission_allowed(user_id) and data not in ("cancel_job", "sync_cancel"):
+    if not telegram_permission_allowed(user_id) and data not in ("cancel_job", "sync_cancel", "ui:cancel", "ui:cancel_input", "ui:cancel_preview"):
         await callback.answer("Bot access requires admin approval. Send /start to request access.", show_alert=True)
+        return
+    if data.startswith("ui:"):
+        if not callback.message or callback.message.chat.id != user_id:
+            await callback.answer("Open the bot in a private chat to use this menu.", show_alert=True)
+            return
+        try:
+            await inline_navigation(client, callback, data, user_id)
+        except Exception:
+            logger.exception("Inline navigation failed for %s", user_id)
+            await callback.answer("Could not complete this action.", show_alert=True)
         return
     if data.startswith("stk:"):
         try:
@@ -6259,6 +6849,8 @@ async def callback_handler(client: Client, callback: CallbackQuery):
             logger.error(f"Sticker action failed: {e}", exc_info=True)
             await callback.answer("Could not complete the action.", show_alert=True)
         return
+    if data in ("style:open", "font:manager", "intro:open"):
+        UI_INPUT_PENDING.pop(user_id, None)
     if data.startswith(("style:", "font:")):
         try:
             if await style_font_callback(client, callback, data, user_id):
@@ -6277,7 +6869,18 @@ async def callback_handler(client: Client, callback: CallbackQuery):
             if mode == "custom":
                 cfg["mode"] = mode
                 save_intro_settings(user_id, cfg)
+        elif data.startswith("intro:duration:"):
+            step = data.rsplit(":", 1)[1]
+            if step not in ("-1", "1"):
+                await callback.answer("Invalid duration adjustment.", show_alert=True)
+                return
+            cfg["duration"] = max(1.0, min(30.0, cfg["duration"] + int(step)))
+            save_intro_settings(user_id, cfg)
         elif data.startswith("intro:edit:"):
+            if ui_has_other_text_prompt(user_id):
+                await callback.answer("Finish or cancel the current text entry first.", show_alert=True)
+                return
+            UI_INPUT_PENDING.pop(user_id, None)
             key = data.rsplit(":", 1)[1]
             if key in INTRO_FIELDS or key in ("custom", "duration"):
                 INTRO_EDIT_PENDING[user_id] = key
@@ -6287,7 +6890,7 @@ async def callback_handler(client: Client, callback: CallbackQuery):
                     "credit": "ගෞරව දැක්වීමේ පෙළ යවන්න:", "custom": "ඔබගේ හැඳින්වීමේ සම්පූර්ණ පෙළ යවන්න. පේළි වෙන් කිරීමට නව පේළි භාවිතා කරන්න:",
                     "duration": "හැඳින්වීමේ කාලය තත්පරවලින් යවන්න (තත්පර 1 සිට 30 දක්වා):",
                 }
-                await callback.message.reply_text(prompts[key])
+                await callback.message.reply_text(prompts[key], reply_markup=input_cancel_keyboard())
                 await callback.answer()
                 return
         await safe_edit(callback.message, intro_settings_text(user_id), reply_markup=intro_settings_keyboard(user_id))
@@ -6314,8 +6917,10 @@ async def callback_handler(client: Client, callback: CallbackQuery):
         await callback.answer("Image-based subtitles (PGS / VobSub) cannot be extracted as SRT.", show_alert=True)
         return
     if data == "sync_cancel":
-        SYNC_WAIT.pop(user_id, None)
-        await safe_edit(callback.message, "❌ **Sync check stopped.**")
+        pending = SYNC_WAIT.pop(user_id, None)
+        if pending:
+            _unlink(pending.get("en_path"))
+        await safe_edit(callback.message, "❌ **Sync check stopped.**", reply_markup=home_keyboard(user_id))
         await callback.answer()
         return
     if data == "dl_open":
@@ -6381,6 +6986,8 @@ async def callback_handler(client: Client, callback: CallbackQuery):
 @bot.on_message(filters.text & filters.private & ~filters.command(KNOWN_COMMANDS))
 async def handle_time_and_process(client: Client, message: Message):
     user_id = message.from_user.id
+    if await handle_ui_input(client, message):
+        return
     if (USER_DATA.get(user_id) or {}).get("quality_name_pending"):
         if await start_named_qualities(client, message.chat.id, user_id, message.text or ""):
             await message.reply_text("✅ Name selected. Starting multi-quality processing…")
