@@ -5,6 +5,7 @@ import time
 import math
 import json
 import shutil
+import copy
 import unicodedata
 import subprocess
 import asyncio
@@ -29,6 +30,7 @@ from typing import Dict, Any, Optional, Tuple
 
 import video_engine as ve
 import quality_engine as qe
+from multi_quality import available_qualities, validate_qualities, quality_filename
 
 from aiohttp import web
 from pyrogram import Client, filters
@@ -1311,6 +1313,8 @@ def convert_srt_to_ass(
     shift_ms: int = 0,
     style: Optional[Dict[str, Any]] = None,
     intro_user_id: Optional[int] = None,
+    intro_snapshot: Optional[Dict[str, Any]] = None,
+    intro_brand: Optional[str] = None,
 ):
     """
     SRT -> ASS with flawless Sinhala complex shaping and colour retention.
@@ -1351,7 +1355,7 @@ def convert_srt_to_ass(
 
     # Intro is added as independent ASS events. Original SRT timestamps are never rewritten.
     if intro_user_id is not None:
-        dialogues.extend(_intro_ass_events(intro_user_id, style, clip_len_ms))
+        dialogues.extend(_intro_ass_events(intro_user_id, style, clip_len_ms, intro_snapshot, intro_brand))
 
     for block in blocks:
         lines = [l.strip() for l in block.split("\n") if l.strip()]
@@ -1785,22 +1789,29 @@ async def hardcode_video_ffmpeg(
     intro_user_id: Optional[int] = None,
 ) -> Tuple[bool, str]:
     work_dir = video_path.parent
-    ass_path = work_dir / f"sub_render_{time.time_ns()}.ass"
+    shared_ass = job.get("multi_ass")
+    ass_path = Path(shared_ass) if shared_ass else work_dir / f"sub_render_{time.time_ns()}.ass"
 
-    convert_srt_to_ass(
-        srt_path, ass_path,
-        watermark_text=wm_text,
-        offset_ms=int(start_secs * 1000),
-        clip_len_ms=int(clip_secs * 1000) if clip_secs > 0 else None,
-        shift_ms=int(delay_ms),
-        style=style,
-        intro_user_id=intro_user_id,
-    )
+    if not shared_ass:
+        convert_srt_to_ass(
+            srt_path, ass_path,
+            watermark_text=wm_text,
+            offset_ms=int(start_secs * 1000),
+            clip_len_ms=int(clip_secs * 1000) if clip_secs > 0 else None,
+            shift_ms=int(delay_ms),
+            style=style,
+            intro_user_id=intro_user_id,
+        )
 
     abs_output_path = output_path.resolve()
     ass_path_esc = str(ass_path.resolve()).replace("\\", "/").replace(":", "\\:")
     fonts_dir_esc = str(FONTS_DIR.resolve()).replace("\\", "/").replace(":", "\\:")
     vf_filter = f"ass='{ass_path_esc}':fontsdir='{fonts_dir_esc}':shaping=complex"
+    target_height = job.get("target_height")
+    if target_height:
+        # Scale before rendering ASS so all versions use the same relative subtitle style.
+        vf_filter = f"scale=-2:{int(target_height)}:flags=lanczos," + vf_filter
+        job["vf_info"] = {"vf": vf_filter, "ass": str(ass_path)}
 
     # ---- keep the original quality: same resolution / fps / codec family, bitrate capped to the source ----
     v_br = plan["v_br"]
@@ -1816,7 +1827,8 @@ async def hardcode_video_ffmpeg(
                                        start_secs, clip_secs, use_t, job)
         if not ok_cut:
             _unlink(audio_cut)
-            _unlink(ass_path)
+            if not shared_ass:
+                _unlink(ass_path)
             return False, ("cancelled" if job.get("cancelled") else "ffmpeg_error")
 
     cmd = ["ffmpeg", "-y", "-hide_banner", "-nostdin", "-loglevel", "warning",
@@ -1848,9 +1860,12 @@ async def hardcode_video_ffmpeg(
     else:
         a_desc = "No audio"
     quality_line = (
-        f"📐 {info['width']}×{info['height']} • {fmt_fps(info['fps'])} fps • {plan['vlabel']} • "
-        f"{v_br / 1_000_000:.2f} Mbps max\n🔊 {a_desc}\n"
-        f"{'⚡ Fast mode' if plan['speed'] == 'fast' else '💎 Best quality mode'}"
+        (f"📐 {target_height}p ({job.get('quality_index', 1)}/{job.get('quality_total', 1)}) • "
+         if target_height else f"📐 {info['width']}×{info['height']} • ")
+        + f"{fmt_fps(info['fps'])} fps • {plan['vlabel']} • "
+        + f"{v_br / 1_000_000:.2f} Mbps max\n🔊 {a_desc}\n"
+        + (f"⚙️ {plan['policy'].label}" if target_height else
+           ('⚡ Fast mode' if plan['speed'] == 'fast' else '💎 Best quality mode'))
     )
 
     process = await asyncio.create_subprocess_exec(
@@ -1914,7 +1929,7 @@ async def hardcode_video_ffmpeg(
             except ProcessLookupError:
                 pass
             await process.wait()
-        if ass_path.exists():
+        if not shared_ass and ass_path.exists():
             ass_path.unlink()
         _unlink(audio_cut)
         job["proc"] = None
@@ -2942,7 +2957,8 @@ def build_embed_cmd(src: Path, srt: Path, out: Path, info: Dict[str, Any], ext: 
 # ---------------- upload helper (retries + cancel) ----------------
 async def upload_result(client: Client, chat_id: int, path: Path, send_name: str, caption: str,
                         status_msg: Message, job: Dict[str, Any], width: int = 0, height: int = 0,
-                        duration: int = 0, thumb: Optional[Path] = None, reply_markup=None) -> bool:
+                        duration: int = 0, thumb: Optional[Path] = None, reply_markup=None,
+                        force_document: bool = False) -> bool:
     for attempt in range(1, 4):
         if job["cancelled"]:
             return False
@@ -2950,7 +2966,7 @@ async def upload_result(client: Client, chat_id: int, path: Path, send_name: str
             up_time = time.time()
             status_msg._last_update_time = 0
             pargs = ("Uploading to Telegram…", status_msg, up_time, client, job)
-            if SEND_AS == "video":
+            if SEND_AS == "video" and not force_document:
                 sent = await client.send_video(
                     chat_id=chat_id, video=str(path), file_name=send_name, duration=duration,
                     width=width, height=height, thumb=str(thumb) if thumb else None,
@@ -4167,7 +4183,10 @@ async def ask_tracks(client: Client, chat_id: int, user_id: int, spec: Dict[str,
     info = lib["info"]
     if not info["audio"] and not info["subs"]:
         sess["tk"] = {"audio": set(), "subs": set(), "spec": spec}
-        await start_after_tracks(client, chat_id, user_id, sess)
+        if spec["type"] == "hardcode":
+            await ask_output_qualities(client, chat_id, user_id, message)
+        else:
+            await start_after_tracks(client, chat_id, user_id, sess)
         return
     keep_a = sess.get("keep_audio")
     keep_a = set(range(len(info["audio"]))) if keep_a is None else set(keep_a)
@@ -4178,6 +4197,84 @@ async def ask_tracks(client: Client, chat_id: int, user_id: int, spec: Dict[str,
         await safe_edit(message, text, reply_markup=kb, parse_mode=ParseMode.HTML)
     else:
         await client.send_message(chat_id, text, reply_markup=kb, parse_mode=ParseMode.HTML)
+
+def quality_selection_view(lib: Dict[str, Any], selection: Dict[str, Any]) -> Tuple[str, InlineKeyboardMarkup]:
+    levels = available_qualities(lib["info"].get("height", 0))
+    selected = selection["selected"]
+    token = selection["token"]
+    rows = [[InlineKeyboardButton(f"{'✅' if level in selected else '⬜'} {level}p",
+                                  callback_data=f"quality:{token}:{level}") for level in levels]] if levels else []
+    if levels:
+        rows.append([InlineKeyboardButton("Select all", callback_data=f"quality:{token}:all"),
+                     InlineKeyboardButton("▶ Render selected", callback_data=f"quality:{token}:go")])
+    rows.append([InlineKeyboardButton("Original resolution (existing workflow)", callback_data=f"quality:{token}:original")])
+    rows.append([InlineKeyboardButton("✖ Cancel", callback_data=f"quality:{token}:cancel")])
+    text = ("📐 **Output resolution**\n\nSelect one or more sizes. Outputs are rendered and sent "
+            "one at a time, highest first. The same subtitle, style and preset are used for each.\n"
+            "Each delivered version uses one free use or credit. Original resolution keeps the existing workflow.")
+    if not levels:
+        text += "\n\nNo listed quality is available without upscaling this source."
+    if Path(lib["name"]).suffix.lower() in (".avi", ".ts", ".webm"):
+        text += "\n\nThe original container is kept; incompatible audio may be converted."
+    return text, InlineKeyboardMarkup(rows)
+
+
+async def ask_output_qualities(client: Client, chat_id: int, user_id: int, message: Optional[Message] = None) -> None:
+    sess, lib = USER_DATA.get(user_id), lib_get(user_id)
+    if not sess or not sess.get("tk") or not lib:
+        return
+    selection = {"token": secrets.token_hex(4), "selected": set(), "source": str(lib["path"]),
+                 "srt": str(sess.get("srt_path") or "")}
+    sess["quality_selection"] = selection
+    text, keyboard = quality_selection_view(lib, selection)
+    if message:
+        await safe_edit(message, text, reply_markup=keyboard)
+    else:
+        await client.send_message(chat_id, text, reply_markup=keyboard)
+
+
+async def quality_callback(client: Client, callback: CallbackQuery, data: str, user_id: int) -> None:
+    sess, lib = USER_DATA.get(user_id), lib_get(user_id)
+    parts = data.split(":")
+    selection = (sess or {}).get("quality_selection")
+    if (len(parts) != 3 or not selection or parts[1] != selection["token"] or not lib
+            or not sess.get("tk") or str(lib["path"]) != selection["source"]
+            or str(sess.get("srt_path") or "") != selection["srt"]):
+        await callback.answer("This selection expired. Start again from /menu.", show_alert=True)
+        return
+    action = parts[2]
+    if action == "cancel":
+        sess.pop("quality_selection", None)
+        await safe_edit(callback.message, "✖ Cancelled.")
+    elif action in ("go", "original"):
+        if user_id in JOBS:
+            await callback.answer("A job is already running.", show_alert=True)
+            return
+        spec = sess["tk"]["spec"]
+        if action == "go":
+            try:
+                spec["qualities"] = validate_qualities(sorted(selection["selected"]), lib["info"].get("height", 0))
+            except ValueError as exc:
+                await callback.answer(str(exc), show_alert=True)
+                return
+        else:
+            spec.pop("qualities", None)
+        sess.pop("quality_selection", None)
+        await safe_edit(callback.message, "✅ Starting processing…")
+        await start_after_tracks(client, callback.message.chat.id, user_id, sess)
+    else:
+        levels = available_qualities(lib["info"].get("height", 0))
+        if action == "all":
+            selection["selected"] = set(levels)
+        elif action.isdigit() and int(action) in levels:
+            selection["selected"] ^= {int(action)}
+        else:
+            await callback.answer("Invalid quality.", show_alert=True)
+            return
+        text, keyboard = quality_selection_view(lib, selection)
+        await safe_edit(callback.message, text, reply_markup=keyboard)
+    await callback.answer()
+
 
 async def start_after_tracks(client: Client, chat_id: int, user_id: int, sess: Dict[str, Any]) -> None:
     tk = sess.get("tk")
@@ -4191,13 +4288,33 @@ async def start_after_tracks(client: Client, chat_id: int, user_id: int, sess: D
         return
     job["outcome"] = "failed"
     job["stage"] = "Getting ready"
+    qualities = spec.get("qualities") if spec["type"] == "hardcode" else None
+    if qualities is not None:
+        try:
+            qualities = validate_qualities(qualities, (lib_get(user_id) or {}).get("info", {}).get("height", 0))
+        except ValueError as exc:
+            job["error"] = str(exc)
+            record_job_finish(user_id)
+            await client.send_message(chat_id, f"⚠️ {exc}")
+            return
     retry_spec = {"kind": spec["type"], "start": int(spec.get("start", 0)), "end": spec.get("end"),
                   "speed": sess.get("speed", DEFAULT_SPEED), "add_watermark": bool(sess.get("add_watermark")),
                   "keep_audio": sorted(sess.get("keep_audio") or []),
                   "keep_subs": sorted(sess.get("keep_subs") or []), "delay_ms": int(sess.get("delay_ms", 0))}
+    if qualities is not None:
+        retry_spec["qualities"] = qualities
+        current_lib = lib_get(user_id) or {}
+        retry_spec["source_path"] = str(current_lib.get("path") or "")
+        retry_spec["subtitle_path"] = str(sess.get("srt_path") or "")
+        retry_spec["multi_settings"] = spec.get("multi_settings") or {
+            "style": dict(ve.get_user_style(user_id)),
+            "watermark": get_wm_text(user_id) if sess.get("add_watermark") else None,
+            "intro": get_intro_settings(user_id),
+            "intro_brand": get_wm_text(user_id),
+        }
     dashboard_history_set_retry(job, retry_spec)
     lib = lib_get(user_id)
-    if lib and spec["type"] in ("hardcode", "embed"):
+    if lib and qualities is None and spec["type"] in ("hardcode", "embed"):
         ext = choose_container(lib["name"])
         default_name = (ve.build_output_filename(lib["name"], ext, ve.get_name_settings(user_id))
                         if spec["type"] == "hardcode" else Path(lib["name"]).stem + ext)
@@ -4219,6 +4336,19 @@ async def start_after_tracks(client: Client, chat_id: int, user_id: int, sess: D
                 logger.warning(f"Could not show optional output-name prompt: {e}")
     if spec["type"] == "embed":
         spawn(embed_job(client, chat_id, user_id, sess, job))
+    elif qualities is not None:
+        sess.pop("next_output_name", None)
+        # Freeze the chosen settings before yielding to the background task.
+        batch_session = dict(sess)
+        batch_session["keep_audio"] = set(sess.get("keep_audio") or ())
+        batch_session["keep_subs"] = set(sess.get("keep_subs") or ())
+        settings_snapshot = retry_spec["multi_settings"]
+        batch_session["style_snapshot"] = dict(settings_snapshot["style"])
+        batch_session["watermark_snapshot"] = settings_snapshot["watermark"]
+        batch_session["intro_snapshot"] = settings_snapshot["intro"]
+        batch_session["intro_brand"] = settings_snapshot["intro_brand"]
+        spawn(multi_quality_job(client, chat_id, user_id, batch_session,
+                                spec.get("start", 0), spec.get("end"), job, qualities))
     else:
         spawn(process_job(client, chat_id, user_id, sess, spec.get("start", 0), spec.get("end"), job))
 
@@ -4236,8 +4366,11 @@ async def tracks_callback(client: Client, callback: CallbackQuery, data: str, us
     if data == "tk:go":
         msg = callback.message
         n_a, n_s = len(tk["audio"]), len(tk["subs"])
-        await safe_edit(msg, f"✅ Tracks: audio {n_a}, subtitles {n_s}. Starting...")
-        await start_after_tracks(client, msg.chat.id, user_id, sess)
+        if tk["spec"]["type"] == "hardcode":
+            await ask_output_qualities(client, msg.chat.id, user_id, msg)
+        else:
+            await safe_edit(msg, f"✅ Tracks: audio {n_a}, subtitles {n_s}. Starting...")
+            await start_after_tracks(client, msg.chat.id, user_id, sess)
         await callback.answer()
         return
     parts = data.split(":")
@@ -4807,8 +4940,9 @@ def intro_settings_keyboard(user_id: int) -> InlineKeyboardMarkup:
     rows += [[B("⏱ Edit Time", callback_data="intro:edit:duration")]]
     return InlineKeyboardMarkup(rows)
 
-def _intro_ass_events(user_id: int, style: Optional[Dict[str, Any]], clip_len_ms: Optional[int]) -> list:
-    cfg = get_intro_settings(user_id)
+def _intro_ass_events(user_id: int, style: Optional[Dict[str, Any]], clip_len_ms: Optional[int],
+                      intro_snapshot: Optional[Dict[str, Any]] = None, intro_brand: Optional[str] = None) -> list:
+    cfg = intro_snapshot if intro_snapshot is not None else get_intro_settings(user_id)
     if not cfg["enabled"]:
         return []
     duration_ms = int(cfg["duration"] * 1000)
@@ -4828,7 +4962,7 @@ def _intro_ass_events(user_id: int, style: Optional[Dict[str, Any]], clip_len_ms
         return [rf"Dialogue: 2,0:00:00.00,{ms_to_ass_time(duration_ms)},Default,,0,0,0,,{{\an5\bord3\shad1\fad(250,350)}}{safe_text}"]
 
     fields = cfg["fields"]
-    brand = clean_wm_text(get_wm_text(user_id)) or "Sadesha.Sub"
+    brand = clean_wm_text(intro_brand if intro_brand is not None else get_wm_text(user_id)) or "Sadesha.Sub"
     promo = fields.get("promo", "").replace("\r", "")
     credit = fields.get("credit", "")
     CY, YE, GR, RD = "&HEBD728&", "&H00EEFF&", "&H1EE146&", "&H2323EB&"
@@ -5795,6 +5929,9 @@ async def callback_handler(client: Client, callback: CallbackQuery):
     if data.startswith("dl:"):
         await delay_callback(client, callback, data, user_id)
         return
+    if data.startswith("quality:"):
+        await quality_callback(client, callback, data, user_id)
+        return
     if data.startswith("tk:"):
         await tracks_callback(client, callback, data, user_id)
         return
@@ -6058,6 +6195,253 @@ async def embed_job(client: Client, chat_id: int, user_id: int, session: Dict[st
             _unlink(out)
             _unlink(thumb)
         await finish_job(client, chat_id, user_id, show_menu=not keep_output_for_delivery)
+
+def build_multi_quality_plan(info: Dict[str, Any], ext: str, speed: str, keep_audio, keep_subs,
+                             clip_secs: float) -> Dict[str, Any]:
+    """Keep the source container for named versions, adapting codecs when needed."""
+    if ext in ve.SUPPORTED_EXT:
+        return build_plan(info, ext, speed, keep_audio, keep_subs, clip_secs=clip_secs)
+    if ext not in (".avi", ".ts", ".webm"):
+        raise ValueError("Multi-quality rendering needs an MP4, MKV, MOV, M4V, AVI, TS or WebM filename.")
+    # The normal encoder policy uses MP4/MKV. AVI/TS use H.264 and WebM uses
+    # VP9, while keeping the same selected speed/quality mode for every version.
+    plan = build_plan(info, ".mkv", speed, keep_audio, keep_subs, clip_secs=clip_secs)
+    policy = copy.copy(plan["policy"])
+    policy.notes = list(policy.notes)
+    policy.warnings = list(policy.warnings)
+    is_webm = ext == ".webm"
+    encoder = "libvpx-vp9" if is_webm else "libx264"
+    if not qe.encoder_available(encoder):
+        raise ValueError(f"The {encoder} encoder is required to retain the {ext} container.")
+    pix_fmt, pix_notes = qe.pick_pix_fmt(info, encoder, preserve=True, legacy_hevc=False)
+    policy.notes.extend(pix_notes)
+    mode = policy.mode
+    if is_webm:
+        preset = {"fast": "8", "balanced": "5", "best": "3", "hq": "2", "lossless": "4"}.get(mode, "5")
+        crf = {"fast": "32", "balanced": "31", "best": "28", "hq": "20"}.get(mode, "31")
+        vargs = ["-c:v", encoder, "-deadline", "good", "-cpu-used", preset, "-pix_fmt", pix_fmt]
+        if policy.lossless:
+            vargs += ["-lossless", "1"]
+        else:
+            vargs += ["-crf", crf, "-b:v", str(policy.cap_bps or 0)]
+        label = "VP9"
+    else:
+        preset = {"fast": qe.ENCODE_PRESET_FAST, "balanced": qe.ENCODE_PRESET_BAL,
+                  "best": qe.ENCODE_PRESET, "hq": qe.QUALITY_HQ_PRESET_X264,
+                  "lossless": qe.QUALITY_LOSSLESS_PRESET_X264}.get(mode, qe.ENCODE_PRESET_FAST)
+        crf = qe.QUALITY_HQ_CRF_X264 if mode == "hq" else qe.ENCODE_CRF
+        vargs = ["-c:v", encoder, "-preset", preset]
+        if policy.lossless:
+            vargs += ["-qp", "0"]
+        else:
+            vargs += ["-crf", str(crf)]
+            if policy.cap_bps:
+                vargs += ["-maxrate", str(policy.cap_bps), "-bufsize", str(policy.cap_bps * 2)]
+        vargs += ["-pix_fmt", pix_fmt]
+        label = "H.264"
+    vargs += qe.color_args(info)
+    policy.encoder, policy.codec, policy.vlabel = encoder, ("vp9" if is_webm else "h264"), label
+    policy.preset, policy.crf, policy.pix_fmt, policy.vargs = str(preset), (None if policy.lossless else crf), pix_fmt, vargs
+    policy.notes.append(f"{ext} container retained using {encoder}.")
+    compatible_audio = {"opus", "vorbis"} if is_webm else {"aac", "mp3", "ac3", "eac3"}
+    audio_codec = "opus" if is_webm else "aac"
+    audio_encoder = "libopus" if is_webm else "aac"
+    aargs, labels, audio_bps, copied = ["-c:a", "copy"], [], 0, 0
+    for index, track_index in enumerate(plan["audio_idx"]):
+        track = info["audio"][track_index]
+        can_copy = track["codec"] in compatible_audio
+        bitrate = track.get("bitrate") or 192000
+        codec = track["codec"] if can_copy else audio_codec
+        if can_copy:
+            copied += 1
+        else:
+            bitrate = 192000
+            aargs += [f"-c:a:{index}", audio_encoder, f"-b:a:{index}", str(bitrate)]
+            policy.notes.append(f"Audio track {track_index + 1} converted to {codec} for {ext}.")
+        audio_bps += bitrate
+        labels.append(ve.audio_track_label(track, codec, track.get("channels", 0), bitrate, keep_title=can_copy))
+    if not plan["audio_idx"]:
+        aargs = ["-an"]
+    plan.update(policy=policy, vargs=vargs, vlabel=label, aargs=aargs, a_total=audio_bps,
+                audio_labels=labels, audio_copied=copied, ext=ext, faststart=False)
+    return plan
+
+
+async def multi_quality_job(
+    client: Client, chat_id: int, user_id: int, session: Dict[str, Any],
+    start_secs: int, end_secs: Optional[int], job: Dict[str, Any], qualities: list,
+) -> None:
+    """Render, upload and remove each version before starting the next one."""
+    lib = lib_get(user_id)
+    if not lib or not session.get("srt_path"):
+        job["outcome"], job["error"] = "failed", "Video or subtitle not found"
+        await finish_job(client, chat_id, user_id)
+        await client.send_message(chat_id, "⚠️ Video or SRT file not found. Please send them again.")
+        return
+
+    info, orig_name = lib["info"], lib["name"]
+    source = Path(lib["path"])
+    original_ext = Path(orig_name).suffix
+    ext = original_ext.lower()
+    send_ext = original_ext
+    stamp = f"{user_id}_{time.time_ns()}"
+    snapshot = OUTPUT_DIR / f"multi_{stamp}.srt"
+    ass = OUTPUT_DIR / f"multi_{stamp}.ass"
+    output = OUTPUT_DIR / f"multi_{stamp}{ext}"
+    thumb = OUTPUT_DIR / f"multi_{stamp}.jpg"
+    status = None
+    completed = []
+    try:
+        qualities = validate_qualities(qualities, info.get("height", 0))
+        total = float(info.get("duration") or 0)
+        if start_secs < 0 or (total and start_secs >= total):
+            raise ValueError("The start time is beyond the video length.")
+        if end_secs is not None and end_secs <= start_secs:
+            raise ValueError("The end time must be after the start time.")
+        if total:
+            clip_secs = min(float(end_secs), total) - start_secs if end_secs is not None else total - start_secs
+            use_t = end_secs is not None and end_secs < total - 0.5
+        elif end_secs is not None:
+            clip_secs, use_t = float(end_secs - start_secs), True
+        else:
+            raise ValueError("Could not read the video length. Please provide a time range.")
+        ok, reason = access_check(user_id, "hc", total)
+        if not ok:
+            job["error"] = "Access denied"
+            await deny_message(client, chat_id, reason)
+            return
+
+        # Snapshot the subtitle and render its ASS once. This also freezes the intro,
+        # watermark, delay and style if the user changes settings during the batch.
+        shutil.copyfile(session["srt_path"], snapshot)
+        style = dict(session.get("style_snapshot") or {})
+        if not style.get("font"):
+            style["font"] = SUB_FONT_FAMILY
+        delay_ms = int(session.get("delay_ms", 0))
+        wm_text = session.get("watermark_snapshot")
+        convert_srt_to_ass(snapshot, ass, watermark_text=wm_text,
+                           offset_ms=int(start_secs * 1000), clip_len_ms=int(clip_secs * 1000),
+                           shift_ms=delay_ms, style=style, intro_user_id=user_id,
+                           intro_snapshot=session.get("intro_snapshot"), intro_brand=session.get("intro_brand"))
+        job["multi_ass"] = str(ass)
+        # One policy is used for all outputs, including when Auto chooses a preset.
+        plan = build_multi_quality_plan(info, ext, session.get("speed", DEFAULT_SPEED), session.get("keep_audio"),
+                                        session.get("keep_subs"), clip_secs=clip_secs)
+        status = await client.send_message(chat_id, "🔍 Preparing multi-quality rendering…", reply_markup=CANCEL_KB)
+        for index, quality in enumerate(qualities):
+            if job.get("cancelled"):
+                break
+            ok, reason = access_check(user_id, "hc", total)
+            if not ok:
+                job["error"] = "Access or credit limit reached"
+                await deny_message(client, chat_id, reason)
+                break
+            job.update(target_height=quality, quality_index=index + 1, quality_total=len(qualities),
+                       stage=f"Preparing {quality}p ({index + 1}/{len(qualities)})", progress=0)
+            output_info = dict(info, width=max(2, round(info["width"] * quality / info["height"] / 2) * 2), height=quality)
+            est = qe.estimate_output_bytes(plan["policy"], output_info, clip_secs, plan["a_total"])
+            if est > TG_MAX_UPLOAD:
+                raise ValueError(f"Estimated {quality}p output exceeds the configured Telegram upload limit.")
+            if shutil.disk_usage(OUTPUT_DIR).free < est * 1.2 + 200 * 1024 * 1024:
+                raise ValueError(f"Not enough disk space for the {quality}p output.")
+            await safe_edit(status, f"🎬 Rendering {quality}p ({index + 1}/{len(qualities)})…", cancel=True)
+            if ENCODE_SEM.locked():
+                await safe_edit(status, f"⏳ Waiting for an encoding slot for {quality}p…", cancel=True)
+            while not job.get("cancelled"):
+                try:
+                    await asyncio.wait_for(ENCODE_SEM.acquire(), timeout=2)
+                    break
+                except asyncio.TimeoutError:
+                    continue
+            else:
+                break
+            try:
+                if job.get("cancelled"):
+                    break
+                await send_event_sticker(client, chat_id, "encoding", job)
+                success, reason = await hardcode_video_ffmpeg(
+                    video_path=source, srt_path=snapshot, output_path=output, info=info, plan=plan,
+                    start_secs=start_secs, clip_secs=clip_secs, use_t=use_t, wm_text=wm_text,
+                    status_msg=status, job=job, delay_ms=delay_ms, style=style, intro_user_id=user_id)
+            finally:
+                ENCODE_SEM.release()
+                await cleanup_event_sticker(chat_id, job, "encoding")
+            if not success:
+                if not job.get("cancelled"):
+                    raise RuntimeError(f"{quality}p rendering failed: {reason}")
+                break
+            if output.stat().st_size > TG_MAX_UPLOAD:
+                raise ValueError(f"The {quality}p output exceeds the configured Telegram upload limit.")
+            if qe.QUALITY_VERIFY and not job.get("cancelled"):
+                await safe_edit(status, f"🛡 Checking {quality}p ({index + 1}/{len(qualities)})…", cancel=True)
+                await send_event_sticker(client, chat_id, "quality", job)
+                try:
+                    out_info, checks = await ve.verify_output(source, info, output, plan, start_secs, clip_secs,
+                                                               snapshot, delay_ms, job, scaled_reference=True)
+                    report = qe.comparison_report(info, out_info, plan["policy"], checks,
+                                                  src_bytes=int(lib.get("size", 0) * clip_secs / total) if total else 0,
+                                                  out_bytes=output.stat().st_size)
+                    await client.send_message(chat_id, f"{quality}p\n{report}", parse_mode=ParseMode.DISABLED)
+                except Exception as exc:
+                    logger.warning("%sp verification failed: %s", quality, exc, exc_info=True)
+                    await client.send_message(chat_id, f"⚠️ Could not verify the {quality}p output.")
+                finally:
+                    await cleanup_event_sticker(chat_id, job, "quality")
+            if job.get("cancelled"):
+                break
+            width, height, duration = await get_video_metadata(output)
+            has_thumb = await generate_thumbnail(output, thumb, duration or clip_secs)
+            send_name = quality_filename(orig_name, quality, send_ext)
+            caption = caption_for_delivery(ve.build_caption(orig_name, height, plan["vlabel"], duration or clip_secs,
+                                                            plan["audio_labels"]), send_name)
+            await safe_edit(status, f"📤 Uploading {quality}p ({index + 1}/{len(qualities)})…", cancel=True)
+            await send_event_sticker(client, chat_id, "upload", job)
+            try:
+                sent = await upload_result(client, chat_id, output, send_name, caption, status, job,
+                                           width, height, duration or int(clip_secs), thumb if has_thumb else None,
+                                           force_document=ext not in (".mp4", ".m4v"))
+            finally:
+                await cleanup_event_sticker(chat_id, job, "upload")
+            if not sent:
+                if not job.get("cancelled"):
+                    raise RuntimeError(f"Telegram upload failed for {quality}p.")
+                break
+            size = output.stat().st_size
+            completed.append(quality)
+            access_commit(user_id, "hc")
+            job.update(output_name=send_name, output_size=size)
+            # If a later version fails, dashboard retry starts with the undelivered versions.
+            retry_spec = dict(job.get("retry_spec") or {})
+            retry_spec["qualities"] = qualities[index + 1:]
+            dashboard_history_set_retry(job, retry_spec)
+            # Never start another encode while a previous output is still on disk.
+            output.unlink()
+            _unlink(thumb)
+        if job.get("cancelled"):
+            job["outcome"] = "cancelled"
+            await safe_edit(status, "❌ Multi-quality job stopped. Already delivered versions remain in the chat.")
+        elif len(completed) == len(qualities):
+            job.update(outcome="completed", stage="All versions delivered", progress=100.0)
+            await safe_edit(status, "✅ Delivered: " + ", ".join(f"{q}p" for q in completed))
+            await send_event_sticker(client, chat_id, "success", job)
+        else:
+            job["outcome"] = "failed"
+            await safe_edit(status, "⚠️ Processing stopped. Already delivered versions remain in the chat.")
+    except Exception as exc:
+        job["outcome"], job["error"] = "failed", str(exc)[:500]
+        logger.error("Multi-quality job failed for %s: %s", user_id, exc, exc_info=True)
+        text = f"❌ Multi-quality processing stopped: {str(exc)[:200]}\nAlready delivered versions remain in the chat."
+        if status:
+            await safe_edit(status, text)
+        else:
+            await client.send_message(chat_id, text)
+    finally:
+        for path in (output, thumb, ass, snapshot):
+            _unlink(path)
+        job.pop("multi_ass", None)
+        job.pop("vf_info", None)
+        await finish_job(client, chat_id, user_id)
+
 
 async def process_job(
     client: Client, chat_id: int, user_id: int, session: Dict[str, Any],
@@ -6573,7 +6957,11 @@ async def dashboard_state(request: web.Request) -> web.Response:
                         retry_extractable = 0 <= idx < len(tracks) and (retry_kind == "audio_extract" or bool(sub_extract_plan(tracks[idx])[0]))
                     except Exception:
                         retry_extractable = False
-                rec["can_retry"] = bool((retry_kind in ("hardcode", "embed") and lib and subtitle["ready"]) or retry_extractable)
+                retry_remaining = "qualities" not in retry_spec or bool(retry_spec["qualities"])
+                if "qualities" in retry_spec:
+                    retry_remaining = (retry_remaining and lib and str(lib.get("path") or "") == retry_spec.get("source_path")
+                                       and str(session.get("srt_path") or "") == retry_spec.get("subtitle_path"))
+                rec["can_retry"] = bool((retry_kind in ("hardcode", "embed") and lib and subtitle["ready"] and retry_remaining) or retry_extractable)
                 rec["error"] = dashboard_safe_error(rec.get("error"))
                 history.append(rec)
             today = time.strftime("%Y-%m-%d", time.localtime())
@@ -6874,6 +7262,11 @@ async def dashboard_start_job(request: web.Request) -> web.Response:
         if end is not None and info.get("duration"):
             end = min(end, int(info["duration"]))
         spec = {"type": "hardcode", "start": start, "end": end}
+        if "qualities" in payload:
+            try:
+                spec["qualities"] = validate_qualities(payload["qualities"], info.get("height", 0))
+            except ValueError as exc:
+                raise web.HTTPBadRequest(text=str(exc))
     else:
         spec = {"type": "embed"}
     session["tk"] = {"audio": audio, "subs": subs, "spec": spec}
@@ -6987,8 +7380,16 @@ async def dashboard_retry_job(request: web.Request) -> web.Response:
                    delay_ms=int(spec.get("delay_ms", 0)),
                    keep_audio=dashboard_track_selection(spec.get("keep_audio"), len(info.get("audio", []))),
                    keep_subs=dashboard_track_selection(spec.get("keep_subs"), len(info.get("subs", []))))
-    session["tk"] = {"audio": session["keep_audio"], "subs": session["keep_subs"],
-                      "spec": {"type": spec["kind"], "start": int(spec.get("start", 0)), "end": spec.get("end")}}
+    retry_job_spec = {"type": spec["kind"], "start": int(spec.get("start", 0)), "end": spec.get("end")}
+    if "qualities" in spec:
+        if str(lib.get("path") or "") != spec.get("source_path") or str(session.get("srt_path") or "") != spec.get("subtitle_path"):
+            raise web.HTTPConflict(text="The original source or subtitle has been replaced; start a new job instead.")
+        try:
+            retry_job_spec["qualities"] = validate_qualities(spec["qualities"], info.get("height", 0))
+            retry_job_spec["multi_settings"] = spec.get("multi_settings")
+        except ValueError as exc:
+            raise web.HTTPConflict(text=str(exc))
+    session["tk"] = {"audio": session["keep_audio"], "subs": session["keep_subs"], "spec": retry_job_spec}
     await start_after_tracks(bot, uid, uid, session)
     if uid not in JOBS:
         raise web.HTTPConflict(text="Retry could not be started")

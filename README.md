@@ -103,6 +103,16 @@
   <tr>
     <td width="50%" valign="top">
 
+### 📐 Multi-quality rendering
+
+After choosing **Hardcode**, the time range, preset, watermark and tracks, select one or more available output resolutions. The Mini App offers the same choice on the Process screen. The existing **Original resolution** workflow is still available.
+
+- A source at least 1080 pixels high offers 1080p, 720p and 480p; a 720p source offers 720p and 480p; a 480p source offers 480p. Smaller sources can use the original-resolution workflow; the bot does not upscale them.
+- Each selected version uses the same subtitle, appearance, watermark, intro, track selection and encoding mode. Videos are rendered and delivered **one at a time, highest first**, and each completed file is deleted locally before the next version begins.
+- The source filename is preserved except for its resolution token (for example, `Film.1080p.mkv` becomes `Film.720p.mkv`). If there is no resolution token, one is added before the extension.
+- Each successfully delivered version consumes its own free hardcode or credit. If a version fails, is cancelled, or the user runs out of credits, later versions are not started; earlier deliveries remain in Telegram. The Jobs screen can retry the remaining versions while the inputs are still available.
+- MP4, MKV, MOV, M4V, AVI, TS and WebM containers are retained. AVI/TS use H.264, and WebM requires FFmpeg's `libvpx-vp9` encoder; incompatible audio tracks may be converted to a format supported by the original container. Non-MP4/M4V versions are sent as Telegram documents.
+
 ### 🔥 Subtitle Engine
 - 🔥 **Hardcode** Sinhala subtitles with complex shaping (libass)
 - 🧩 **Embed** soft subtitles into the video

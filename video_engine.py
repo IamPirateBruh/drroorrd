@@ -1979,9 +1979,10 @@ async def decode_check(path: Path, duration: float) -> Tuple[bool, str]:
 _BAND = {"bottom": "crop=iw:ih*0.30:0:ih*0.70", "top": "crop=iw:ih*0.30:0:0",
          "mid": "crop=iw:ih*0.30:0:ih*0.35"}
 
-async def _psnr(src: Path, s_ts: float, out: Path, o_ts: float, band: str) -> Optional[float]:
+async def _psnr(src: Path, s_ts: float, out: Path, o_ts: float, band: str, reference_size=None) -> Optional[float]:
     crop = _BAND[band]
-    fc = f"[0:v]{crop},setpts=PTS-STARTPTS[a];[1:v]{crop},setpts=PTS-STARTPTS[b];[a][b]psnr"
+    scale = f"scale={reference_size[0]}:{reference_size[1]}:flags=lanczos," if reference_size else ""
+    fc = f"[0:v]{scale}{crop},setpts=PTS-STARTPTS[a];[1:v]{crop},setpts=PTS-STARTPTS[b];[a][b]psnr"
     rc, _, err = await _capture(["ffmpeg", "-hide_banner", "-nostdin", "-ss", f"{s_ts:.3f}", "-i", str(src),
                                  "-ss", f"{o_ts:.3f}", "-i", str(out), "-frames:v", "1", "-filter_complex", fc,
                                  "-f", "null", "-"], 60)
@@ -2008,20 +2009,20 @@ def sample_cue_times(srt_path: Path, start_secs: float, clip_secs: float, delay_
                 picks.append(t)
     return picks, None
 
-async def subtitle_presence(src: Path, out: Path, start_secs: float, times: list, band: str = "bottom") -> Tuple[Optional[int], int]:
+async def subtitle_presence(src: Path, out: Path, start_secs: float, times: list, band: str = "bottom", reference_size=None) -> Tuple[Optional[int], int]:
     """Heuristic: in the subtitle band the output must differ MORE from the source than in the opposite (control) band."""
     control = "top" if band != "top" else "bottom"
     hits = 0
     for t in times:
-        pb = await _psnr(src, start_secs + t, out, t, band)
-        pc = await _psnr(src, start_secs + t, out, t, control)
+        pb = await _psnr(src, start_secs + t, out, t, band, reference_size)
+        pc = await _psnr(src, start_secs + t, out, t, control, reference_size)
         if pb is None or pc is None:
             return None, len(times)
         if pb < pc - 2.5 or (pb < 60 and pc >= 90):
             hits += 1
     return hits, len(times)
 
-async def ssim_psnr_samples(src: Path, out: Path, start_secs: float, clip_secs: float, band_control: str = "top") -> Optional[Tuple[float, float, int]]:
+async def ssim_psnr_samples(src: Path, out: Path, start_secs: float, clip_secs: float, band_control: str = "top", reference_size=None) -> Optional[Tuple[float, float, int]]:
     """Mean SSIM / PSNR over up to 3 short windows, measured on the region subtitles normally do not touch."""
     crop = {"top": "crop=iw:ih*0.55:0:0", "bottom": "crop=iw:ih*0.55:0:ih*0.45"}[band_control]
     win = min(6.0, max(clip_secs / 4, 1.0))
@@ -2029,7 +2030,8 @@ async def ssim_psnr_samples(src: Path, out: Path, start_secs: float, clip_secs: 
     ss_vals, ps_vals = [], []
     for f in spots:
         a = max(min(clip_secs * f, clip_secs - win - 0.1), 0.0)
-        fc = (f"[0:v]{crop},setpts=PTS-STARTPTS[a];[1:v]{crop},setpts=PTS-STARTPTS[b];[a][b]ssim;")
+        scale = f"scale={reference_size[0]}:{reference_size[1]}:flags=lanczos," if reference_size else ""
+        fc = (f"[0:v]{scale}{crop},setpts=PTS-STARTPTS[a];[1:v]{crop},setpts=PTS-STARTPTS[b];[a][b]ssim;")
         rc, _, err = await _capture(["ffmpeg", "-hide_banner", "-nostdin", "-ss", f"{start_secs + a:.3f}", "-t", f"{win:.2f}", "-i", str(src),
                                      "-ss", f"{a:.3f}", "-t", f"{win:.2f}", "-i", str(out), "-filter_complex", fc.rstrip(";"),
                                      "-f", "null", "-"], 120)
@@ -2066,11 +2068,12 @@ async def lossless_frame_check(src: Path, vf: str, pix_fmt: str, out: Path, star
 
 async def verify_output(src_path: Path, src_info: Dict[str, Any], out_path: Path, plan: Dict[str, Any], start_secs: float,
                         clip_secs: float, srt_path: Optional[Path], delay_ms: int, job: Dict[str, Any],
-                        sub_band: str = "bottom") -> Tuple[Dict[str, Any], Dict[str, Any]]:
+                        sub_band: str = "bottom", scaled_reference: bool = False) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """Runs every post-encode check. Returns (output probe info, checks dict for quality_engine.comparison_report)."""
     out_info = await probe_video(out_path)
     raw = await probe_raw(out_path)
     pol = plan["policy"]
+    reference_size = (out_info["width"], out_info["height"]) if scaled_reference and out_info["width"] and out_info["height"] else None
     checks: Dict[str, Any] = {"audio_expected": len(plan["audio_idx"])}
     checks["complete"] = out_info["duration"] > 0 and abs(out_info["duration"] - clip_secs) <= max(1.5, clip_secs * 0.01)
     checks["resolution_ok"] = (out_info["width"], out_info["height"]) == (src_info["width"], src_info["height"])
@@ -2101,16 +2104,16 @@ async def verify_output(src_path: Path, src_info: Dict[str, Any], out_path: Path
     if srt_path is not None and qe.metric_filters_available().get("psnr"):
         times, _ = sample_cue_times(srt_path, start_secs, clip_secs, delay_ms)
         if times:
-            hits, total = await subtitle_presence(src_path, out_path, start_secs, times, sub_band)
+            hits, total = await subtitle_presence(src_path, out_path, start_secs, times, sub_band, reference_size)
             checks["subtitle_text"] = ("NOT VERIFIED" if hits is None else
                                        (f"DETECTED ({hits}/{total} sampled cues)" if hits else f"NOT DETECTED (0/{total})"))
         else:
             checks["subtitle_text"] = "NOT VERIFIED (no sample cue in this clip)"
     if qe.QUALITY_METRICS and qe.metric_filters_available().get("ssim"):
-        res = await ssim_psnr_samples(src_path, out_path, start_secs, clip_secs, "top" if sub_band != "top" else "bottom")
+        res = await ssim_psnr_samples(src_path, out_path, start_secs, clip_secs, "top" if sub_band != "top" else "bottom", reference_size)
         if res:
             psnr_txt = ">99 dB" if res[1] >= 99.9 else f"{res[1]:.1f} dB"
-            checks["quality_text"] = f"SSIM {res[0]:.4f} | PSNR {psnr_txt} ({res[2]} sample(s), subtitle-free area)"
+            checks["quality_text"] = f"SSIM {res[0]:.4f} | PSNR {psnr_txt} ({res[2]} sample(s), subtitle-free area" + (", scaled source" if reference_size else "") + ")"
     if pol.lossless and job.get("vf_info"):
         secs = min(qe.QUALITY_LOSSLESS_CHECK_SECS, clip_secs)
         ok, n = await lossless_frame_check(src_path, job["vf_info"]["vf"], pol.pix_fmt, out_path, start_secs, secs)
