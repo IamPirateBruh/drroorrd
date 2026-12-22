@@ -558,7 +558,13 @@ async def probe_video(video_path: Path) -> Dict[str, Any]:
     process = await asyncio.create_subprocess_exec(
         *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
     )
-    stdout, _ = await process.communicate()
+    try:
+        stdout, _ = await process.communicate()
+    except asyncio.CancelledError:
+        if process.returncode is None:
+            process.kill()
+        await process.wait()
+        raise
 
     info: Dict[str, Any] = {
         "width": 1280, "height": 720, "duration": 0.0, "fps": 0.0,
@@ -1284,7 +1290,13 @@ async def probe_raw(path: Path) -> Dict[str, Any]:
     process = await asyncio.create_subprocess_exec(
         *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
     )
-    out, _ = await process.communicate()
+    try:
+        out, _ = await process.communicate()
+    except asyncio.CancelledError:
+        if process.returncode is None:
+            process.kill()
+        await process.wait()
+        raise
     try:
         return json.loads(out.decode("utf-8"))
     except Exception:
@@ -1951,16 +1963,22 @@ def track_stems(kind: str, tracks: list) -> list:
 # OUTPUT VERIFICATION (completeness, playability, A/V sync, subtitles, metrics, lossless frame check)
 # ==============================================================================
 async def _capture(cmd: list, timeout: float = 120) -> Tuple[int, str, str]:
+    proc = None
     try:
         proc = await asyncio.create_subprocess_exec(
             *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
         return proc.returncode, out.decode("utf-8", errors="ignore"), err.decode("utf-8", errors="ignore")
-    except asyncio.TimeoutError:
-        try:
-            proc.kill()
-        except Exception:
-            pass
+    except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+        if proc is not None:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+            await proc.wait()
+        if isinstance(exc, asyncio.CancelledError):
+            raise
         return -9, "", "timeout"
     except Exception as e:
         return -1, "", str(e)

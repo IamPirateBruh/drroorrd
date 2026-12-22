@@ -1,5 +1,6 @@
 """Regression tests for multi-quality selection and sequential delivery."""
 import asyncio
+import copy
 import os
 import re
 import shutil
@@ -153,6 +154,48 @@ class SequentialDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.job['outcome'], 'cancelled')
 
 
+    async def test_custom_name_used_for_every_quality(self):
+        original_session = self.session
+        self.session = lambda: dict(original_session(), multi_output_name='Custom.1080p.mkv')
+        await self.run_batch()
+        uploads = [event[1] for event in self.events if event[0] == 'upload']
+        self.assertEqual(uploads, ['Custom.1080p.mkv', 'Custom.720p.mkv', 'Custom.480p.mkv'])
+
+    async def test_watermark_appearance_is_frozen_for_the_batch(self):
+        cfg = {'text': 'Brand', 'color': '#FF0000', 'position': 'top-right', 'size': 55}
+        original_session = self.session
+        self.session = lambda: dict(original_session(), watermark_snapshot='Brand', watermark_style_snapshot=cfg.copy())
+        seen = []
+        async def render(**kwargs):
+            self.assertEqual(len(seen), 1)
+            cfg['size'] = 12
+            kwargs['output_path'].write_bytes(b'video')
+            return True, 'ok'
+        def prepare(src, dst, **kwargs):
+            seen.append(copy.deepcopy(kwargs['watermark_style']))
+            dst.write_text(src.read_text())
+        with patch.object(main, 'convert_srt_to_ass', side_effect=prepare), \
+             patch.object(main, 'hardcode_video_ffmpeg', side_effect=render), \
+             patch.object(main, 'upload_result', new=AsyncMock(return_value=True)):
+            await main.multi_quality_job(self.client, 7, 7, self.session(), 0, None, self.job, [1080, 720, 480])
+        self.assertEqual(seen[0]['size'], 55)
+        self.assertEqual(self.job['outcome'], 'completed')
+
+    async def test_verification_timeout_does_not_block_other_qualities(self):
+        cancelled = []
+        async def stuck(*args, **kwargs):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.append(True)
+        with patch.object(main.qe, 'QUALITY_VERIFY', True), \
+             patch.object(main, 'MULTI_VERIFY_TIMEOUT_SECONDS', 0.01), \
+             patch.object(main.ve, 'verify_output', side_effect=stuck):
+            await self.run_batch()
+        self.assertEqual(len(cancelled), 3)
+        self.assertEqual(len(self.commits), 3)
+        self.assertEqual(self.job['outcome'], 'completed')
+
     async def test_partial_failure_retries_only_undelivered_versions(self):
         calls = []
         async def render(**kwargs):
@@ -188,8 +231,13 @@ class SelectionFlowTests(unittest.IsolatedAsyncioTestCase):
             await main.quality_callback(None, callback, 'quality:test:1080', uid)
             await main.quality_callback(None, callback, 'quality:test:go', uid)
             self.assertEqual(session['tk']['spec']['qualities'], [1080, 480])
-            start.assert_awaited_once()
+            start.assert_not_awaited()
             self.assertNotIn('quality_selection', session)
+            self.assertIn('quality_name_pending', session)
+            self.assertTrue(await main.start_named_qualities(None, 7, uid, 'Custom.1080p'))
+            self.assertEqual(session['tk']['spec']['multi_output_name'], 'Custom.1080p.mkv')
+            start.assert_awaited_once()
+            self.assertFalse(await main.start_named_qualities(None, 7, uid, 'Too late'))
 
     async def test_original_option_preserves_existing_single_output_flow(self):
         uid = 998879

@@ -31,6 +31,7 @@ from typing import Dict, Any, Optional, Tuple
 import video_engine as ve
 import quality_engine as qe
 from multi_quality import available_qualities, validate_qualities, quality_filename
+from bot_settings import POSITIONS, validate_backup, validate_watermark
 
 from aiohttp import web
 from pyrogram import Client, filters
@@ -291,6 +292,15 @@ def _reset_missing_user_fonts() -> None:
     except Exception as e:
         logger.warning("Could not clean saved user fonts: %s", e)
 
+# A mounted directory keeps settings across container redeploys. Existing files remain
+# the fallback for a first deployment with this option enabled.
+_settings_dir_value = os.environ.get("BOT_SETTINGS_DIR", "").strip()
+SETTINGS_DIR = Path(_settings_dir_value).expanduser() if _settings_dir_value else BASE_DIR
+SETTINGS_DIR.mkdir(parents=True, exist_ok=True)
+if SETTINGS_DIR.resolve() != BASE_DIR.resolve():
+    ve.STYLE_FILE = SETTINGS_DIR / "style_settings.json"
+    if ve.STYLE_FILE.exists():
+        ve.STYLES = ve._load_styles()
 _reset_missing_user_fonts()
 
 USER_DATA: Dict[int, Dict[str, Any]] = {}
@@ -299,19 +309,21 @@ BACKGROUND_TASKS: set = set()
 ENCODE_SEM = asyncio.Semaphore(MAX_PARALLEL_JOBS)
 
 # ---- per-user watermark text (saved to a small json file) ----
-WM_FILE = BASE_DIR / "watermark_settings.json"
+WM_FILE = SETTINGS_DIR / "watermark_settings.json"
 
 def _load_wm_settings() -> Dict[str, str]:
     try:
-        with open(WM_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
+        path = WM_FILE if WM_FILE.exists() else BASE_DIR / "watermark_settings.json"
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
     except Exception:
         return {}
 
 WM_SETTINGS: Dict[str, str] = _load_wm_settings()
 
 # ---- per-user automatic intro settings ----
-INTRO_FILE = BASE_DIR / "intro_settings.json"
+INTRO_FILE = SETTINGS_DIR / "intro_settings.json"
 INTRO_FIELDS = ("title", "promo", "website", "telegram", "credit")
 INTRO_DEFAULTS = {
     "enabled": False,
@@ -329,7 +341,8 @@ INTRO_DEFAULTS = {
 
 def _load_intro_settings() -> Dict[str, Dict[str, Any]]:
     try:
-        raw = json.loads(INTRO_FILE.read_text(encoding="utf-8"))
+        path = INTRO_FILE if INTRO_FILE.exists() else BASE_DIR / "intro_settings.json"
+        raw = json.loads(path.read_text(encoding="utf-8"))
         return raw if isinstance(raw, dict) else {}
     except Exception:
         return {}
@@ -379,6 +392,72 @@ def set_wm_text(user_id: int, text: str) -> None:
             json.dump(WM_SETTINGS, f, ensure_ascii=False)
     except Exception as e:
         logger.error(f"Could not save watermark settings: {e}")
+
+# Appearance is bot-specific; the existing shared watermark text remains compatible.
+WM_APPEARANCE_FILE = SETTINGS_DIR / "bot_watermark_appearance.json"
+try:
+    WM_APPEARANCE = json.loads(WM_APPEARANCE_FILE.read_text(encoding="utf-8"))
+    if not isinstance(WM_APPEARANCE, dict):
+        WM_APPEARANCE = {}
+except (OSError, ValueError):
+    WM_APPEARANCE = {}
+
+
+def atomic_json_write(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(path)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+
+
+BOT_PERMISSIONS_FILE = SETTINGS_DIR / "bot_permissions.json"
+try:
+    if BOT_PERMISSIONS_FILE.exists():
+        BOT_PERMISSIONS = json.loads(BOT_PERMISSIONS_FILE.read_text(encoding="utf-8"))
+        if (not isinstance(BOT_PERMISSIONS, dict) or type(BOT_PERMISSIONS.get("required")) is not bool
+                or not isinstance(BOT_PERMISSIONS.get("grants"), dict)
+                or any(not isinstance(k, str) or not k.isdigit() or type(v) is not bool
+                       for k, v in BOT_PERMISSIONS["grants"].items())):
+            raise ValueError("invalid bot permissions format")
+    else:
+        BOT_PERMISSIONS = {"required": False, "grants": {}}
+except (OSError, ValueError) as exc:
+    raise RuntimeError("Cannot safely load bot permissions; check bot_permissions.json") from exc
+
+
+def save_bot_permissions(settings: Dict[str, Any]) -> None:
+    atomic_json_write(BOT_PERMISSIONS_FILE, settings)
+    BOT_PERMISSIONS.clear()
+    BOT_PERMISSIONS.update(settings)
+
+
+def get_bot_watermark(user_id: int) -> Dict[str, Any]:
+    alignment = {v: k for k, v in POSITIONS.items()}
+    try:
+        size = max(12, min(120, int(WM_FONT_SIZE)))
+    except ValueError:
+        size = 28
+    color = WATERMARK_COLOR if re.fullmatch(r"#[0-9a-fA-F]{6}", WATERMARK_COLOR) else "#87CEFA"
+    cfg = {"text": re.sub(r"[\x00-\x1f]", "", clean_wm_text(get_wm_text(user_id))), "color": color,
+           "position": alignment.get(int(WATERMARK_ALIGN), "bottom-left"), "size": size}
+    saved = WM_APPEARANCE.get(str(user_id))
+    if isinstance(saved, dict):
+        cfg.update({key: saved[key] for key in ("color", "position", "size") if key in saved})
+    return validate_watermark(cfg)
+
+
+def save_bot_watermark(user_id: int, cfg: Dict[str, Any]) -> None:
+    cfg = validate_watermark(cfg)
+    updated = dict(WM_APPEARANCE)
+    updated[str(user_id)] = {key: cfg[key] for key in ("color", "position", "size")}
+    atomic_json_write(WM_APPEARANCE_FILE, updated)
+    WM_APPEARANCE.clear()
+    WM_APPEARANCE.update(updated)
+
 
 try:
     bot = Client(
@@ -643,7 +722,7 @@ ACCESS_DB: Dict[str, Any] = {"users": {}}      # users / credits / limits (see A
 
 def _sticker_store_dirs() -> list:
     dirs = []
-    custom = os.environ.get("STICKER_STORE_DIR", "").strip()
+    custom = os.environ.get("STICKER_STORE_DIR", "").strip() or _settings_dir_value
     if custom:
         dirs.append(Path(custom))
     elif Path("/data").is_dir() and os.access("/data", os.W_OK):      # Hugging Face persistent storage
@@ -1315,6 +1394,7 @@ def convert_srt_to_ass(
     intro_user_id: Optional[int] = None,
     intro_snapshot: Optional[Dict[str, Any]] = None,
     intro_brand: Optional[str] = None,
+    watermark_style: Optional[Dict[str, Any]] = None,
 ):
     """
     SRT -> ASS with flawless Sinhala complex shaping and colour retention.
@@ -1328,7 +1408,10 @@ def convert_srt_to_ass(
     content = content.replace("\r\n", "\n").replace("\r", "\n")
     blocks = re.split(r"\n\s*\n", content.strip())
 
-    wm_col = ass_colour(WATERMARK_COLOR)
+    wm = validate_watermark(watermark_style) if watermark_style is not None else None
+    wm_col = ass_colour(wm["color"] if wm else WATERMARK_COLOR)
+    wm_size = wm["size"] if wm else WM_FONT_SIZE
+    wm_align = POSITIONS[wm["position"]] if wm else WATERMARK_ALIGN
 
     ass_header = (
         "[Script Info]\n"
@@ -1342,7 +1425,7 @@ def convert_srt_to_ass(
         "[V4+ Styles]\n"
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
         + default_style_line(ve.style_font_family(style), style) + "\n"
-        f"Style: WatermarkStyle,{WM_FONT_FAMILY},{WM_FONT_SIZE},{wm_col},&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,1.5,0.8,{WATERMARK_ALIGN},{WATERMARK_MARGIN},{WATERMARK_MARGIN},{WATERMARK_MARGIN},1\n\n"
+        f"Style: WatermarkStyle,{WM_FONT_FAMILY},{wm_size},{wm_col},&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,1.5,0.8,{wm_align},{WATERMARK_MARGIN},{WATERMARK_MARGIN},{WATERMARK_MARGIN},1\n\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     )
@@ -1801,6 +1884,7 @@ async def hardcode_video_ffmpeg(
             shift_ms=int(delay_ms),
             style=style,
             intro_user_id=intro_user_id,
+            watermark_style=job.get("bot_watermark_style"),
         )
 
     abs_output_path = output_path.resolve()
@@ -2553,7 +2637,8 @@ def persist_library_entry(user_id: int, entry: Dict[str, Any]) -> None:
                    "size": int(entry.get("size") or file_path.stat().st_size),
                    "info": entry.get("info") or {}, "raw": entry.get("raw") or {},
                    "added": float(entry.get("added") or time.time()),
-                   "expires": float(entry.get("expires") or time.time() + KEEP_MINUTES * 60)}
+                   "expires": float(entry.get("expires") or time.time() + KEEP_MINUTES * 60),
+                   "telegram_original": bool(entry.get("telegram_original"))}
         tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         tmp.replace(meta)
     except Exception as exc:
@@ -2576,13 +2661,17 @@ async def restore_library() -> int:
                 _unlink(meta)
                 continue
             expires = float(payload.get("expires") or 0)
+            added = float(payload.get("added") or file_path.stat().st_mtime)
+            if payload.get("telegram_original"):
+                expires = min(expires, added + 12 * 3600)
             if expires <= now:
                 _unlink(file_path); _unlink(meta)
                 continue
             LIBRARY[uid] = {"path": str(file_path), "name": str(payload.get("name") or file_path.name),
                             "size": int(payload.get("size") or file_path.stat().st_size),
                             "info": payload.get("info") or {}, "raw": payload.get("raw") or {},
-                            "added": float(payload.get("added") or file_path.stat().st_mtime), "expires": expires}
+                            "added": added, "expires": expires,
+                            "telegram_original": bool(payload.get("telegram_original"))}
             restored += 1
         except Exception as exc:
             logger.warning("Could not restore library record %s: %s", meta.name, exc)
@@ -2635,8 +2724,25 @@ def lib_remove(user_id: int, remove_srt: bool = True) -> None:
 
 def lib_touch(user_id: int, extra_minutes: int = 0) -> None:
     e = LIBRARY.get(user_id)
-    if e:
+    if e and not e.get("telegram_original"):
         e["expires"] = max(e["expires"], time.time() + (KEEP_MINUTES + extra_minutes) * 60)
+
+def cleanup_expired_telegram_orphans(now: float) -> None:
+    """Clean only Telegram-named files not referenced by a live entry or job."""
+    for path in LIBRARY_DIR.iterdir():
+        match = re.fullmatch(r"(\d+)_(\d+)(\.[^.]+)", path.name)
+        if not match or path.suffix.lower() not in VIDEO_EXTS or not path.is_file():
+            continue
+        uid = int(match.group(1))
+        current = LIBRARY.get(uid)
+        if uid in JOBS or (current and Path(current["path"]).resolve() == path.resolve()):
+            continue
+        try:
+            if now - path.stat().st_mtime >= 12 * 3600:
+                _unlink(path)
+        except OSError:
+            logger.warning("Could not inspect orphaned video %s", path.name, exc_info=True)
+
 
 async def library_janitor() -> None:
     """Deletes expired server files / old sync reports, never while a job is using them."""
@@ -2648,6 +2754,7 @@ async def library_janitor() -> None:
                 continue
             if now > e["expires"] or not Path(e["path"]).exists():
                 lib_remove(uid)
+        cleanup_expired_telegram_orphans(now)
         for token, r in list(SYNC_REPORTS.items()):
             if now - r["created"] > 6 * 3600:
                 SYNC_REPORTS.pop(token, None)
@@ -4180,6 +4287,7 @@ async def ask_tracks(client: Client, chat_id: int, user_id: int, spec: Dict[str,
     lib, sess = lib_get(user_id), USER_DATA.get(user_id)
     if not lib or not sess:
         return
+    spec = dict(spec, bot_origin=True)
     info = lib["info"]
     if not info["audio"] and not info["subs"]:
         sess["tk"] = {"audio": set(), "subs": set(), "spec": spec}
@@ -4260,8 +4368,18 @@ async def quality_callback(client: Client, callback: CallbackQuery, data: str, u
         else:
             spec.pop("qualities", None)
         sess.pop("quality_selection", None)
-        await safe_edit(callback.message, "✅ Starting processing…")
-        await start_after_tracks(client, callback.message.chat.id, user_id, sess)
+        if action == "go":
+            token = secrets.token_hex(5)
+            sess["quality_name_pending"] = {"token": token, "source": str(lib["path"]),
+                                            "srt": str(sess.get("srt_path") or "")}
+            await safe_edit(callback.message,
+                "📝 Send one output name for all selected qualities, or keep the original. "
+                "Only the quality token will change for each file.",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
+                    "⏭ Keep original name", callback_data=f"qname:skip:{token}")]]))
+        else:
+            await safe_edit(callback.message, "✅ Starting processing…")
+            await start_after_tracks(client, callback.message.chat.id, user_id, sess)
     else:
         levels = available_qualities(lib["info"].get("height", 0))
         if action == "all":
@@ -4276,6 +4394,26 @@ async def quality_callback(client: Client, callback: CallbackQuery, data: str, u
     await callback.answer()
 
 
+async def start_named_qualities(client: Client, chat_id: int, user_id: int, name: Optional[str]) -> bool:
+    sess, lib = USER_DATA.get(user_id), lib_get(user_id)
+    pending = (sess or {}).get("quality_name_pending")
+    if not pending or not lib or not sess.get("tk") or user_id in JOBS:
+        return False
+    if str(lib["path"]) != pending["source"] or str(sess.get("srt_path") or "") != pending["srt"]:
+        sess.pop("quality_name_pending", None)
+        return False
+    if name is not None:
+        selected = sanitize_output_filename(name, lib["name"])
+        if not selected:
+            return False
+        sess["tk"]["spec"]["multi_output_name"] = selected
+    else:
+        sess["tk"]["spec"].pop("multi_output_name", None)
+    sess.pop("quality_name_pending", None)
+    await start_after_tracks(client, chat_id, user_id, sess)
+    return True
+
+
 async def start_after_tracks(client: Client, chat_id: int, user_id: int, sess: Dict[str, Any]) -> None:
     tk = sess.get("tk")
     if not tk:
@@ -4288,6 +4426,8 @@ async def start_after_tracks(client: Client, chat_id: int, user_id: int, sess: D
         return
     job["outcome"] = "failed"
     job["stage"] = "Getting ready"
+    if spec.get("bot_origin") and sess.get("add_watermark"):
+        job["bot_watermark_style"] = get_bot_watermark(user_id)
     qualities = spec.get("qualities") if spec["type"] == "hardcode" else None
     if qualities is not None:
         try:
@@ -4303,6 +4443,7 @@ async def start_after_tracks(client: Client, chat_id: int, user_id: int, sess: D
                   "keep_subs": sorted(sess.get("keep_subs") or []), "delay_ms": int(sess.get("delay_ms", 0))}
     if qualities is not None:
         retry_spec["qualities"] = qualities
+        retry_spec["multi_output_name"] = spec.get("multi_output_name")
         current_lib = lib_get(user_id) or {}
         retry_spec["source_path"] = str(current_lib.get("path") or "")
         retry_spec["subtitle_path"] = str(sess.get("srt_path") or "")
@@ -4311,6 +4452,7 @@ async def start_after_tracks(client: Client, chat_id: int, user_id: int, sess: D
             "watermark": get_wm_text(user_id) if sess.get("add_watermark") else None,
             "intro": get_intro_settings(user_id),
             "intro_brand": get_wm_text(user_id),
+            "watermark_style": job.get("bot_watermark_style"),
         }
     dashboard_history_set_retry(job, retry_spec)
     lib = lib_get(user_id)
@@ -4343,8 +4485,10 @@ async def start_after_tracks(client: Client, chat_id: int, user_id: int, sess: D
         batch_session["keep_audio"] = set(sess.get("keep_audio") or ())
         batch_session["keep_subs"] = set(sess.get("keep_subs") or ())
         settings_snapshot = retry_spec["multi_settings"]
+        batch_session["multi_output_name"] = spec.get("multi_output_name")
         batch_session["style_snapshot"] = dict(settings_snapshot["style"])
         batch_session["watermark_snapshot"] = settings_snapshot["watermark"]
+        batch_session["watermark_style_snapshot"] = settings_snapshot.get("watermark_style")
         batch_session["intro_snapshot"] = settings_snapshot["intro"]
         batch_session["intro_brand"] = settings_snapshot["intro_brand"]
         spawn(multi_quality_job(client, chat_id, user_id, batch_session,
@@ -4578,6 +4722,8 @@ async def start_demo(client: Client, user_id: int, start_secs: float) -> None:
         return
     sess["delay_ms"] = dl["delay"]                    # the demo always uses the delay you are looking at
     dl["await_demo"] = False
+    if sess.get("add_watermark"):
+        job["bot_watermark_style"] = get_bot_watermark(user_id)
     spawn(process_job(client, dl["chat"], user_id, sess, int(start), int(min(start + length, dur)), job, True))
 
 async def delay_callback(client: Client, callback: CallbackQuery, data: str, user_id: int) -> None:
@@ -4681,7 +4827,7 @@ async def delay_callback(client: Client, callback: CallbackQuery, data: str, use
 # ------------------------------------------------------------------------------
 # 7. PYROGRAM BOT HANDLERS & CALLBACKS
 # ------------------------------------------------------------------------------
-KNOWN_COMMANDS = ["start", "cancel", "setwm", "wm", "fonttest", "setfont", "fonts", "style", "introsettings", "intro", "sync", "menu", "delete", "stickers", "done", "webapp", "me", "account", "user", "users", "credit", "app_on", "app_off"]
+KNOWN_COMMANDS = ["permissions", "wmstyle", "exportsettings", "importsettings", "start", "cancel", "setwm", "wm", "fonttest", "setfont", "fonts", "style", "introsettings", "intro", "sync", "menu", "delete", "stickers", "done", "webapp", "me", "account", "user", "users", "credit", "app_on", "app_off"]
 
 def time_prompt_keyboard(speed: str = DEFAULT_SPEED) -> InlineKeyboardMarkup:
     def lbl(key: str, name: str) -> str:
@@ -4728,9 +4874,10 @@ async def start_handler(client: Client, message: Message):
         "🔤 `/fonts` — upload, list and delete your fonts\n"
         "🧩 `/stickers` — save your own bot stickers\n"
         "🔄 `/sync` — English / Sinhala subtitle timing report\n"
-        "🏷 `/setwm name` — watermark  •  📝 `/introsettings` — automatic intro\n"
+        "🏷 `/setwm name` and `/wmstyle` — watermark  •  📝 `/introsettings` — automatic intro\n"
+        "💾 `/exportsettings` / `/importsettings` — back up or restore settings\n"
         "❌ `/cancel` — stop the running job\n\n"
-        f"🕒 Your uploaded video is kept on the server for {KEEP_MINUTES} minutes.\n"
+        "🕒 Videos sent to the bot are kept for up to 12 hours.\n"
         f"🏷 Watermark: `{get_wm_text(message.from_user.id)}`"
     )
     if not webapp_on:
@@ -4813,6 +4960,24 @@ async def _react(client: Client, chat_id: int, message_id: int, emoji: str = "")
     except Exception as e:
         logger.debug("Reaction error: %s", e)
 
+@bot.on_message(filters.private, group=-3)
+async def telegram_permission_gate(client: Client, message: Message):
+    """Only Telegram messages are gated; dashboard APIs keep their existing policy."""
+    user = message.from_user
+    if not user:
+        return
+    access_register(user)
+    if telegram_permission_allowed(user.id):
+        return
+    words = (message.text or "").split(None, 1)
+    command = words[0].split("@", 1)[0].lower() if words else ""
+    if command in ("/me", "/account", "/cancel", "/delete"):
+        return
+    await message.reply_text("🔒 Bot access requires admin approval. Tap below to request access.",
+                             reply_markup=request_keyboard())
+    message.stop_propagation()
+
+
 @bot.on_message(filters.private & (filters.text | filters.video | filters.document), group=-2)
 async def react_to_message(client: Client, message: Message):
     """Instant reaction = 'the bot got it'. Never blocks or stops the real handler."""
@@ -4862,6 +5027,8 @@ async def sticker_collect_handler(client: Client, message: Message):
 async def sticker_backup_import_handler(client: Client, message: Message):
     """Send stickers_backup.json / sticker_store.json to the bot to restore every sticker and setting."""
     name = (message.document.file_name or "").lower()
+    if message.from_user.id in SETTINGS_IMPORT_PENDING:
+        return
     if not (name.endswith(".json") and "sticker" in name) or not _bot_admin_ok(message.from_user.id):
         return
     try:
@@ -4902,6 +5069,148 @@ async def wm_handler(client: Client, message: Message):
         "To change it: `/setwm Your Text`"
     )
 
+SETTINGS_IMPORT_PENDING: set = set()
+SETTINGS_MAX_BYTES = 64 * 1024
+
+
+def export_bot_settings(user_id: int) -> Dict[str, Any]:
+    return validate_backup({"version": 1, "subtitle_style": ve.get_user_style(user_id),
+                            "intro": get_intro_settings(user_id), "watermark": get_bot_watermark(user_id)})
+
+
+def apply_bot_settings(user_id: int, data: Any) -> None:
+    """Validate the complete backup before touching any settings or access data."""
+    backup = validate_backup(data)
+    font = backup["subtitle_style"]["font"]
+    if font:
+        allowed = {SUB_FONT_FAMILY, ve.get_user_style(user_id).get("font")}
+        allowed.update(font_family_of(path, path.stem) for path in sinhala_font_files(user_id))
+        if font not in allowed:
+            raise ValueError("The selected font is not available to your account; upload it first")
+    uid = str(int(user_id))
+    styles, intros = dict(ve.STYLES), dict(INTRO_SETTINGS)
+    watermarks, appearances = dict(WM_SETTINGS), dict(WM_APPEARANCE)
+    styles[uid], intros[uid] = backup["subtitle_style"], backup["intro"]
+    wm = backup["watermark"]
+    watermarks[uid] = wm["text"]
+    appearances[uid] = {k: wm[k] for k in ("color", "position", "size")}
+    files = [(ve.STYLE_FILE, styles), (INTRO_FILE, intros), (WM_FILE, watermarks),
+             (WM_APPEARANCE_FILE, appearances)]
+    # All validation is complete first. On a write failure, restore already written
+    # files best-effort and never update in-memory state as a successful import.
+    old = [(path, path.read_bytes() if path.exists() else None) for path, _ in files]
+    written = []
+    try:
+        for path, contents in files:
+            atomic_json_write(path, contents)
+            written.append(path)
+    except Exception:
+        for path, previous in old:
+            if path not in written:
+                continue
+            try:
+                if previous is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    temp = path.with_name(path.name + ".rollback")
+                    temp.write_bytes(previous)
+                    temp.replace(path)
+            except OSError:
+                logger.exception("Could not roll back settings file %s", path)
+        raise
+    for target, replacement in ((ve.STYLES, styles), (INTRO_SETTINGS, intros),
+                                 (WM_SETTINGS, watermarks), (WM_APPEARANCE, appearances)):
+        target.clear()
+        target.update(replacement)
+
+
+def _no_duplicate_json_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate JSON field")
+        result[key] = value
+    return result
+
+
+@bot.on_message(filters.command("wmstyle") & filters.private)
+async def watermark_style_handler(client: Client, message: Message):
+    user_id = message.from_user.id
+    cfg = get_bot_watermark(user_id)
+    args = (message.text or "").split()
+    if len(args) == 3:
+        key, value = args[1].lower(), args[2]
+        try:
+            if key == "color":
+                cfg["color"] = value
+            elif key == "position":
+                cfg["position"] = value.lower()
+            elif key == "size":
+                cfg["size"] = int(value)
+            else:
+                raise ValueError("Unknown setting")
+            save_bot_watermark(user_id, cfg)
+        except (ValueError, OSError) as exc:
+            await message.reply_text(f"⚠️ Could not save watermark: {str(exc)[:120]}")
+            return
+        cfg = get_bot_watermark(user_id)
+    elif len(args) != 1:
+        await message.reply_text("Use /wmstyle to see the available settings.")
+        return
+    await message.reply_text(
+        f"🏷 **Watermark:** `{cfg['text']}`\nColor: `{cfg['color']}` • Position: `{cfg['position']}` • Size: `{cfg['size']}`\n\n"
+        "Set text with /setwm; appearance with `/wmstyle color #RRGGBB`, "
+        "`/wmstyle size 28`, or `/wmstyle position top-right`.\n"
+        "Positions: top-left, top-center, top-right, bottom-left, bottom-center, bottom-right. Size: 12–120.")
+
+
+@bot.on_message(filters.command("exportsettings") & filters.private)
+async def export_settings_handler(client: Client, message: Message):
+    try:
+        data = json.dumps(export_bot_settings(message.from_user.id), ensure_ascii=False, indent=2).encode("utf-8")
+        document = io.BytesIO(data)
+        document.name = "bot-settings.json"
+        await client.send_document(message.chat.id, document, caption="Your subtitle, intro and watermark settings.")
+    except Exception as exc:
+        logger.warning("Could not export settings: %s", exc, exc_info=True)
+        await message.reply_text("⚠️ Could not export your settings.")
+
+
+@bot.on_message(filters.command("importsettings") & filters.private)
+async def import_settings_handler(client: Client, message: Message):
+    SETTINGS_IMPORT_PENDING.add(message.from_user.id)
+    await message.reply_text("Send your exported bot-settings.json (maximum 64 KB). /cancel stops the import.")
+
+
+async def receive_settings_import(client: Client, message: Message) -> None:
+    uid = message.from_user.id
+    doc = message.document
+    size = getattr(doc, "file_size", 0) or 0
+    if not (doc.file_name or "").lower().endswith(".json") or not 0 < size <= SETTINGS_MAX_BYTES:
+        await message.reply_text("⚠️ Send a JSON file no larger than 64 KB, or /cancel.")
+        return
+    try:
+        async with TELEGRAM_DOWNLOAD_LOCK:
+            file = await client.download_media(message, in_memory=True)
+        if file is None:
+            raise ValueError("Download failed")
+        data = file.getvalue()
+        if len(data) > SETTINGS_MAX_BYTES:
+            raise ValueError("File is too large")
+        parsed = json.loads(data.decode("utf-8"), object_pairs_hook=_no_duplicate_json_keys,
+                            parse_constant=lambda _: (_ for _ in ()).throw(ValueError("Invalid number")))
+        apply_bot_settings(uid, parsed)
+    except (ValueError, TypeError, UnicodeError, OSError) as exc:
+        await message.reply_text(f"⚠️ Settings not imported: {str(exc)[:160]}")
+        return
+    except Exception:
+        logger.exception("Settings import failed for %s", uid)
+        await message.reply_text("⚠️ Settings import failed. No changes were confirmed.")
+        return
+    SETTINGS_IMPORT_PENDING.discard(uid)
+    await message.reply_text("✅ Your subtitle, intro and watermark settings were imported.")
+
+
 @bot.on_message(filters.command("style") & filters.private)
 async def style_handler(client: Client, message: Message):
     await message.reply_text(style_panel_text(message.from_user.id), reply_markup=style_panel_keyboard())
@@ -4913,7 +5222,7 @@ async def font_manager_handler(client: Client, message: Message):
 
 def intro_settings_text(user_id: int) -> str:
     cfg = get_intro_settings(user_id)
-    mode = "Editable Structure" if cfg["mode"] == "custom" else "Permenent Structure"
+    mode = "Editable Structure" if cfg["mode"] == "custom" else "Legacy structure (select Editable to change)"
     return (
         "📝 **Auto Intro Settings**\n\n"
         f"Status: **{'Activated' if cfg['enabled'] else 'Deactivated'}**\n"
@@ -4927,7 +5236,7 @@ def intro_settings_keyboard(user_id: int) -> InlineKeyboardMarkup:
     B = InlineKeyboardButton
     rows = [
         [B("🔛 Activate" if not cfg["enabled"] else "⏸ Deactivate", callback_data="intro:toggle")],
-        [B("🧩 Permenent Structure" , callback_data="intro:mode:fields"), B("✍️ Editable Structure", callback_data="intro:mode:custom")],
+        [B("✍️ Editable Structure", callback_data="intro:mode:custom")],
     ]
     if cfg["mode"] == "fields":
         rows += [
@@ -5072,6 +5381,10 @@ async def setfont_handler(client: Client, message: Message):
 @bot.on_message(filters.command("cancel") & filters.private)
 async def cancel_handler(client: Client, message: Message):
     user_id = message.from_user.id
+    if user_id in SETTINGS_IMPORT_PENDING:
+        SETTINGS_IMPORT_PENDING.discard(user_id)
+        await message.reply_text("❌ Settings import cancelled.")
+        return
     pending_token = USER_PENDING_RENAME.pop(user_id, None)
     if pending_token and pending_token in PENDING_DELIVERIES:
         await message.reply_text("ℹ️ Name entry stopped. Use the prompt below to send with the old name or discard the output.")
@@ -5083,6 +5396,9 @@ async def cancel_handler(client: Client, message: Message):
         await message.reply_text("❌ **Sync check stopped.**")
     else:
         sess = USER_DATA.get(user_id)
+        if sess and sess.pop("quality_name_pending", None):
+            await message.reply_text("❌ Multi-quality name selection cancelled.")
+            return
         if sess:
             sess.pop("pending", None)
         await message.reply_text("ℹ️ **No job is running.**")
@@ -5128,6 +5444,9 @@ async def handle_document(client: Client, message: Message):
     user_id = message.from_user.id
     file_name = message.document.file_name or ""
     low = file_name.lower()
+    if user_id in SETTINGS_IMPORT_PENDING:
+        await receive_settings_import(client, message)
+        return
 
     if low.endswith(".srt"):
         if user_id in SYNC_WAIT:
@@ -5304,15 +5623,53 @@ def access_active() -> bool:
     return ACCESS_ON and bool(admin_ids())
 
 
-def _save_access() -> None:
-    for folder in _sticker_store_dirs():
+def permission_admin_ids() -> set:
+    # WebApp and sticker administrators are not automatically approval admins.
+    return _env_int_set("ADMIN_IDS")
+
+
+def telegram_permission_allowed(user_id: int) -> bool:
+    if not BOT_PERMISSIONS["required"] or int(user_id) in permission_admin_ids():
+        return True
+    return BOT_PERMISSIONS["grants"].get(str(int(user_id)), False)
+
+
+@bot.on_message(filters.command("permissions") & filters.private)
+async def permissions_handler(client: Client, message: Message):
+    uid = message.from_user.id
+    if int(uid) not in permission_admin_ids():
+        await message.reply_text("⛔ Admin only.")
+        return
+    parts = (message.text or "").split()
+    if len(parts) > 1:
+        action = parts[1].lower()
+        if action not in ("on", "off"):
+            await message.reply_text("Use /permissions on or /permissions off.")
+            return
+        new = {"required": action == "on", "grants": dict(BOT_PERMISSIONS["grants"])}
         try:
-            tmp = folder / "access_db.tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(ACCESS_DB, f, ensure_ascii=False)
-            os.replace(tmp, folder / "access_db.json")
+            save_bot_permissions(new)
+        except OSError:
+            await message.reply_text("⚠️ Could not persist the permission setting. Check storage permissions.")
+            return
+    state = "on" if BOT_PERMISSIONS["required"] else "off"
+    await message.reply_text(f"🔐 Bot approval is **{state}**. Use /users to approve or revoke users. "
+                             "Existing credit and duration limits are separate.")
+
+
+def _save_access() -> bool:
+    primary_ok = False
+    for index, folder in enumerate(_sticker_store_dirs()):
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            atomic_json_write(folder / "access_db.json", ACCESS_DB)
+            if index == 0:
+                primary_ok = True
         except Exception as e:
             logger.warning("Could not save users in %s: %s", folder, e)
+            if index == 0:
+                break
+    return primary_ok
 
 
 def load_access_db() -> None:
@@ -5338,14 +5695,15 @@ async def _delayed_access_backup() -> None:
         await backup_sticker_store(bot, admins[0])
 
 
-def touch_access() -> None:
-    """Save now, and pin a fresh backup (about a minute after the last change) so nothing is lost on restart."""
-    _save_access()
+def touch_access() -> bool:
+    """Save immediately and schedule a Telegram backup when configured."""
+    saved = _save_access()
     if admin_ids() and (_access_backup_task["t"] is None or _access_backup_task["t"].done()):
         task = asyncio.ensure_future(_delayed_access_backup())
         _access_backup_task["t"] = task
         BACKGROUND_TASKS.add(task)
         task.add_done_callback(BACKGROUND_TASKS.discard)
+    return saved
 
 
 def _acc(user_id: int) -> Dict[str, Any]:
@@ -5458,6 +5816,7 @@ def card_text(user_id: int) -> str:
     else:
         status = "🆓 Free"
     return (f"🧾 **User Card**\n\n👤 {who}\n🆔 `{user_id}`\nStatus: {status}\n"
+            f"🔐 Bot approval: **{'Granted' if BOT_PERMISSIONS['grants'].get(str(int(user_id)), False) else 'Not granted'}**\n"
             f"💳 Credits: **{u['credits']}**\n⏱ Max video: **{fmt_limit(u['max_min'])}**\n"
             f"🆓 Free used: hardcode {u['free_hc']}/{FREE_HARDCODE} • embed {u['free_em']}/{FREE_EMBED}\n"
             f"📊 Done: hardcode {u['done_hc']} • embed {u['done_em']}")
@@ -5470,8 +5829,10 @@ def card_keyboard(user_id: int) -> InlineKeyboardMarkup:
         [B("💳 −1", callback_data=f"acc:cr:{user_id}:-1"), B("💳 +1", callback_data=f"acc:cr:{user_id}:1"),
          B("💳 +5", callback_data=f"acc:cr:{user_id}:5"), B("💳 +10", callback_data=f"acc:cr:{user_id}:10")],
         lim[:3], lim[3:],
-        [B("✅ Approve", callback_data=f"acc:ap:{user_id}"),
-         B("🔓 Unblock" if u["blocked"] else "⛔ Block", callback_data=f"acc:bl:{user_id}")],
+        [B("✅ Grant bot access", callback_data=f"acc:grant:{user_id}"),
+         B("🚫 Revoke bot access", callback_data=f"acc:revoke:{user_id}")],
+        [B("💳 Approve credits", callback_data=f"acc:ap:{user_id}")],
+        [B("🔓 Unblock" if u["blocked"] else "⛔ Block", callback_data=f"acc:bl:{user_id}")],
         [B("🔄 Reset free", callback_data=f"acc:rf:{user_id}"), B("🗑 Zero credits", callback_data=f"acc:zc:{user_id}")],
         [B("🔃 Refresh", callback_data=f"acc:card:{user_id}"), B("📋 Users", callback_data="acc:list")],
     ])
@@ -5517,7 +5878,8 @@ async def access_callback(client: Client, callback: CallbackQuery, data: str, ui
         return
     if action == "req":
         u = _acc(uid)
-        if is_admin(uid) or not access_active():
+        if (int(uid) in permission_admin_ids() or
+                not (access_active() or BOT_PERMISSIONS["required"])):
             await callback.answer("No request is needed.", show_alert=True)
             return
         if u["blocked"]:
@@ -5528,7 +5890,8 @@ async def access_callback(client: Client, callback: CallbackQuery, data: str, ui
             return
         u["requested"] = time.time()
         touch_access()
-        for admin in sorted(admin_ids()):
+        recipients = permission_admin_ids() if BOT_PERMISSIONS["required"] else admin_ids()
+        for admin in sorted(recipients):
             try:
                 await client.send_message(admin, "📨 **Access request**\n\n" + card_text(uid), reply_markup=card_keyboard(uid))
             except Exception:
@@ -5548,7 +5911,24 @@ async def access_callback(client: Client, callback: CallbackQuery, data: str, ui
     if not target:
         await callback.answer()
         return
+    if action in ("grant", "revoke") and int(uid) not in permission_admin_ids():
+        await callback.answer("Only ADMIN_IDS may manage bot access.", show_alert=True)
+        return
+    if action in ("grant", "revoke"):
+        updated = {"required": BOT_PERMISSIONS["required"], "grants": dict(BOT_PERMISSIONS["grants"])}
+        updated["grants"][str(target)] = action == "grant"
+        try:
+            save_bot_permissions(updated)
+        except OSError:
+            await callback.answer("Could not persist bot access. Check storage.", show_alert=True)
+            return
+        await show(card_text(target), card_keyboard(target))
+        await callback.answer("Saved")
+        await notify_user(client, target, "✅ Your bot access was granted." if action == "grant"
+                          else "🚫 Your bot access was revoked.")
+        return
     u = _acc(target)
+    original = dict(u)
     note = ""
     if action == "cr":
         u["credits"] = max(0, u["credits"] + int(parts[3]))
@@ -5573,7 +5953,11 @@ async def access_callback(client: Client, callback: CallbackQuery, data: str, ui
     elif action == "zc":
         u["credits"] = 0
         note = "💳 Your credits were set to **0**."
-    touch_access()
+    if not touch_access():
+        u.clear()
+        u.update(original)
+        await callback.answer("Could not persist the change. Check storage.", show_alert=True)
+        return
     await show(card_text(target), card_keyboard(target))
     await callback.answer("Saved")
     if note:
@@ -5631,7 +6015,10 @@ if ACCESS_ON and not admin_ids():
     logger.warning("Access control is OFF: set ADMIN_IDS (your Telegram user ID) to turn it on.")
 
 
-FAST_DL_STREAMS = max(1, int(os.environ.get("TG_DOWNLOAD_STREAMS", "8") or 8))
+# Pyrofork establishes a new exported authorization for every media stream.
+# Serializing Telegram downloads avoids concurrent imports of the same DC authorization.
+TELEGRAM_DOWNLOAD_LOCK = asyncio.Lock()
+FAST_DL_STREAMS = 1
 FAST_DL_MIN_BYTES = 20 * 1024 * 1024
 
 
@@ -5667,10 +6054,14 @@ async def fast_download(client: Client, message: Message, dest: str, progress=No
 
         ranges = [(i * per, min(per, total_chunks - i * per)) for i in range(streams) if i * per < total_chunks]
         await asyncio.gather(*(worker(a, c) for a, c in ranges))
-    except Exception as e:
-        logger.warning("Fast download failed, using the normal download: %s", e)
+    except BaseException as e:
         os.close(fd)
         _unlink(Path(tmp))
+        if isinstance(e, asyncio.CancelledError):
+            raise
+        if not isinstance(e, Exception):
+            raise
+        logger.warning("Fast download failed, using the normal download: %s", e)
         return None
     os.close(fd)
     if (job is not None and job.get("cancelled")) or done["n"] != size:
@@ -5707,9 +6098,10 @@ async def store_video(client: Client, message: Message) -> None:
             return
         dest = LIBRARY_DIR / f"{user_id}_{message.id}{Path(name).suffix or '.mp4'}"
         dl_args = ("Receiving video…", status, time.time(), client, job)
-        path = await fast_download(client, message, str(dest), progress_bar, dl_args, job)
-        if not path and not job["cancelled"]:
-            path = await client.download_media(message, file_name=str(dest), progress=progress_bar, progress_args=dl_args)
+        async with TELEGRAM_DOWNLOAD_LOCK:
+            path = await fast_download(client, message, str(dest), progress_bar, dl_args, job)
+            if not path and not job["cancelled"]:
+                path = await client.download_media(message, file_name=str(dest), progress=progress_bar, progress_args=dl_args)
         await cleanup_event_sticker(message.chat.id, job, "received")
         await cleanup_event_sticker(message.chat.id, job, "download")
         if job["cancelled"] or not path:
@@ -5732,8 +6124,9 @@ async def store_video(client: Client, message: Message) -> None:
         old = lib_get(user_id)
         if old:
             lib_remove(user_id, remove_srt=False)
+        added = time.time()
         entry = {"path": str(path), "name": name, "size": Path(path).stat().st_size, "info": info, "raw": raw,
-                 "added": time.time(), "expires": time.time() + KEEP_MINUTES * 60}
+                 "added": added, "expires": added + 12 * 3600, "telegram_original": True}
         LIBRARY[user_id] = entry
         persist_library_entry(user_id, entry)
         for k_ in ("keep_audio", "keep_subs", "dl", "dl_cues", "delay_ms", "tk"):
@@ -5856,6 +6249,9 @@ async def callback_handler(client: Client, callback: CallbackQuery):
             logger.error(f"Access action failed: {e}", exc_info=True)
             await callback.answer("Could not complete the action.", show_alert=True)
         return
+    if not telegram_permission_allowed(user_id) and data not in ("cancel_job", "sync_cancel"):
+        await callback.answer("Bot access requires admin approval. Send /start to request access.", show_alert=True)
+        return
     if data.startswith("stk:"):
         try:
             await sticker_callback(client, callback, data, user_id)
@@ -5878,7 +6274,7 @@ async def callback_handler(client: Client, callback: CallbackQuery):
             save_intro_settings(user_id, cfg)
         elif data.startswith("intro:mode:"):
             mode = data.rsplit(":", 1)[1]
-            if mode in ("fields", "custom"):
+            if mode == "custom":
                 cfg["mode"] = mode
                 save_intro_settings(user_id, cfg)
         elif data.startswith("intro:edit:"):
@@ -5929,6 +6325,16 @@ async def callback_handler(client: Client, callback: CallbackQuery):
     if data.startswith("dl:"):
         await delay_callback(client, callback, data, user_id)
         return
+    if data.startswith("qname:skip:"):
+        pending = (USER_DATA.get(user_id) or {}).get("quality_name_pending")
+        if not pending or pending.get("token") != data.rsplit(":", 1)[1]:
+            await callback.answer("This name choice has expired.", show_alert=True)
+        elif await start_named_qualities(client, callback.message.chat.id, user_id, None):
+            await safe_edit(callback.message, "✅ Original name selected. Starting processing…")
+            await callback.answer()
+        else:
+            await callback.answer("Selection expired or a job is already running.", show_alert=True)
+        return
     if data.startswith("quality:"):
         await quality_callback(client, callback, data, user_id)
         return
@@ -5975,6 +6381,12 @@ async def callback_handler(client: Client, callback: CallbackQuery):
 @bot.on_message(filters.text & filters.private & ~filters.command(KNOWN_COMMANDS))
 async def handle_time_and_process(client: Client, message: Message):
     user_id = message.from_user.id
+    if (USER_DATA.get(user_id) or {}).get("quality_name_pending"):
+        if await start_named_qualities(client, message.chat.id, user_id, message.text or ""):
+            await message.reply_text("✅ Name selected. Starting multi-quality processing…")
+        else:
+            await message.reply_text("⚠️ Invalid name or selection expired. Try again from /menu.")
+        return
     pending_intro = INTRO_EDIT_PENDING.pop(user_id, None)
     if pending_intro:
         cfg = get_intro_settings(user_id)
@@ -6267,6 +6679,9 @@ def build_multi_quality_plan(info: Dict[str, Any], ext: str, speed: str, keep_au
     return plan
 
 
+MULTI_VERIFY_TIMEOUT_SECONDS = 90
+
+
 async def multi_quality_job(
     client: Client, chat_id: int, user_id: int, session: Dict[str, Any],
     start_secs: int, end_secs: Optional[int], job: Dict[str, Any], qualities: list,
@@ -6322,7 +6737,8 @@ async def multi_quality_job(
         convert_srt_to_ass(snapshot, ass, watermark_text=wm_text,
                            offset_ms=int(start_secs * 1000), clip_len_ms=int(clip_secs * 1000),
                            shift_ms=delay_ms, style=style, intro_user_id=user_id,
-                           intro_snapshot=session.get("intro_snapshot"), intro_brand=session.get("intro_brand"))
+                           intro_snapshot=session.get("intro_snapshot"), intro_brand=session.get("intro_brand"),
+                           watermark_style=session.get("watermark_style_snapshot"))
         job["multi_ass"] = str(ass)
         # One policy is used for all outputs, including when Auto chooses a preset.
         plan = build_multi_quality_plan(info, ext, session.get("speed", DEFAULT_SPEED), session.get("keep_audio"),
@@ -6376,8 +6792,23 @@ async def multi_quality_job(
                 await safe_edit(status, f"🛡 Checking {quality}p ({index + 1}/{len(qualities)})…", cancel=True)
                 await send_event_sticker(client, chat_id, "quality", job)
                 try:
-                    out_info, checks = await ve.verify_output(source, info, output, plan, start_secs, clip_secs,
-                                                               snapshot, delay_ms, job, scaled_reference=True)
+                    verify_task = asyncio.create_task(ve.verify_output(
+                        source, info, output, plan, start_secs, clip_secs,
+                        snapshot, delay_ms, job, scaled_reference=True))
+                    try:
+                        deadline = asyncio.get_running_loop().time() + MULTI_VERIFY_TIMEOUT_SECONDS
+                        while not verify_task.done():
+                            if job.get("cancelled"):
+                                raise RuntimeError("Verification cancelled")
+                            remaining = deadline - asyncio.get_running_loop().time()
+                            if remaining <= 0:
+                                raise TimeoutError("Verification timed out")
+                            await asyncio.wait({verify_task}, timeout=min(1, remaining))
+                        out_info, checks = await verify_task
+                    finally:
+                        if not verify_task.done():
+                            verify_task.cancel()
+                            await asyncio.gather(verify_task, return_exceptions=True)
                     report = qe.comparison_report(info, out_info, plan["policy"], checks,
                                                   src_bytes=int(lib.get("size", 0) * clip_secs / total) if total else 0,
                                                   out_bytes=output.stat().st_size)
@@ -6391,7 +6822,7 @@ async def multi_quality_job(
                 break
             width, height, duration = await get_video_metadata(output)
             has_thumb = await generate_thumbnail(output, thumb, duration or clip_secs)
-            send_name = quality_filename(orig_name, quality, send_ext)
+            send_name = quality_filename(session.get("multi_output_name") or orig_name, quality, send_ext)
             caption = caption_for_delivery(ve.build_caption(orig_name, height, plan["vlabel"], duration or clip_secs,
                                                             plan["audio_labels"]), send_name)
             await safe_edit(status, f"📤 Uploading {quality}p ({index + 1}/{len(qualities)})…", cancel=True)
@@ -6462,7 +6893,7 @@ async def process_job(
 
     video_path, orig_name, info = Path(lib["path"]), lib["name"], lib["info"]
     srt_path = session["srt_path"]
-    wm_text = get_wm_text(user_id) if session.get("add_watermark") else None
+    wm_text = ((job.get("bot_watermark_style") or {}).get("text") or get_wm_text(user_id)) if session.get("add_watermark") else None
     out_ext = ".mp4" if demo else choose_container(orig_name)
     default_send_name = (Path(orig_name).stem + ".demo.mp4") if demo else ve.build_output_filename(
         orig_name, out_ext, ve.get_name_settings(user_id))
@@ -7387,6 +7818,7 @@ async def dashboard_retry_job(request: web.Request) -> web.Response:
         try:
             retry_job_spec["qualities"] = validate_qualities(spec["qualities"], info.get("height", 0))
             retry_job_spec["multi_settings"] = spec.get("multi_settings")
+            retry_job_spec["multi_output_name"] = spec.get("multi_output_name")
         except ValueError as exc:
             raise web.HTTPConflict(text=str(exc))
     session["tk"] = {"audio": session["keep_audio"], "subs": session["keep_subs"], "spec": retry_job_spec}
@@ -7529,6 +7961,9 @@ BOT_COMMANDS = [
     BotCommand("setfont", "Choose a font"),
     BotCommand("setwm", "Set watermark text"),
     BotCommand("wm", "Show watermark text"),
+    BotCommand("wmstyle", "Set watermark color, position and size"),
+    BotCommand("exportsettings", "Export your settings as JSON"),
+    BotCommand("importsettings", "Import your settings from JSON"),
     BotCommand("introsettings", "Configure your automatic intro"),
     BotCommand("intro", "Download a sample intro subtitle"),
     BotCommand("sync", "Subtitle sync check"),
@@ -7536,6 +7971,7 @@ BOT_COMMANDS = [
     BotCommand("done", "Finish sticker setup"),
     BotCommand("webapp", "Web App on / off / status"),
     BotCommand("me", "Your account, credits and limits"),
+    BotCommand("permissions", "Admin: bot approval on or off"),
     BotCommand("users", "Admin: user list"),
     BotCommand("user", "Admin: open a user card"),
     BotCommand("credit", "Admin: add credits"),
