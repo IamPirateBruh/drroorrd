@@ -3,6 +3,8 @@ import asyncio
 import json
 import os
 import sys
+import shutil
+import subprocess
 import tempfile
 import time
 import unittest
@@ -51,6 +53,59 @@ class RetentionTests(unittest.IsolatedAsyncioTestCase):
 
 
 class VerificationProcessTests(unittest.IsolatedAsyncioTestCase):
+    async def test_noisy_subprocess_timeout_drains_and_reaps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pidfile = Path(tmp) / 'noisy-pid'
+            code = ('import os,time,sys;open(sys.argv[1],"w").write(str(os.getpid()));'
+                    'sys.stdout.write("x"*200000);sys.stdout.flush();'
+                    'sys.stderr.write("y"*200000);sys.stderr.flush();time.sleep(60)')
+            rc, _, err = await asyncio.wait_for(
+                video_engine._capture([sys.executable, '-c', code, str(pidfile)], 0.3), 3)
+            self.assertEqual((rc, err), (-9, 'timeout'))
+            with self.assertRaises(ProcessLookupError):
+                os.kill(int(pidfile.read_text()), 0)
+
+    async def test_quick_verification_skips_expensive_metrics(self):
+        info = {'width': 1920, 'height': 1080, 'duration': 10, 'fps': 24,
+                'v_codec': 'h264', 'bit_depth': 8, 'audio': []}
+        plan = {'policy': type('Policy', (), {'lossless': True})(), 'audio_idx': []}
+        with patch.object(video_engine, 'probe_video', return_value=info), \
+             patch.object(video_engine, 'probe_raw', return_value={'streams': []}), \
+             patch.object(video_engine, 'decode_check', return_value=(True, '')) as decode, \
+             patch.object(video_engine.qe, 'metric_filters_available', side_effect=AssertionError('expensive check')), \
+             patch.object(video_engine, 'lossless_frame_check', side_effect=AssertionError('lossless check')):
+            _, checks = await video_engine.verify_output(Path('source'), info, Path('out'), plan, 0, 10,
+                                                          Path('subs'), 0, {'vf_info': {'vf': 'x'}},
+                                                          scaled_reference=True, quick=True)
+        decode.assert_awaited_once_with(Path('out'), 10, quick=True)
+        self.assertTrue(checks['playable'])
+        self.assertNotIn('subtitle_text', checks)
+        self.assertNotIn('quality_text', checks)
+        self.assertNotIn('lossless_text', checks)
+
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'FFmpeg and FFprobe are required')
+    async def test_real_hardcoded_resolutions_pass_quick_verification(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, srt, ass = root / 'source.mp4', root / 'sub.srt', root / 'sub.ass'
+            srt.write_text('1\n00:00:00,000 --> 00:00:01,900\nTest subtitles\n')
+            subprocess.run(['ffmpeg', '-y', '-v', 'error', '-f', 'lavfi', '-i',
+                            'color=c=blue:s=1920x1080:r=2:d=2', '-c:v', 'libx264',
+                            '-preset', 'ultrafast', '-threads', '1', '-pix_fmt', 'yuv420p', str(source)], check=True)
+            main.convert_srt_to_ass(srt, ass)
+            source_info = await video_engine.probe_video(source)
+            plan = {'policy': type('Policy', (), {'lossless': False})(), 'audio_idx': []}
+            for height in (1080, 720, 480):
+                out = root / f'{height}.mp4'
+                subprocess.run(['ffmpeg', '-y', '-v', 'error', '-i', str(source), '-vf',
+                                f'scale=-2:{height},ass={ass}', '-c:v', 'libx264', '-preset',
+                                'ultrafast', '-threads', '1', '-pix_fmt', 'yuv420p', str(out)], check=True)
+                out_info, checks = await asyncio.wait_for(video_engine.verify_output(
+                    source, source_info, out, plan, 0, 2, srt, 0, {}, scaled_reference=True, quick=True), 20)
+                self.assertEqual(out_info['height'], height)
+                self.assertTrue(checks['complete'])
+                self.assertTrue(checks['playable'])
+
     async def test_capture_timeout_and_cancellation_reap_child(self):
         with tempfile.TemporaryDirectory() as tmp:
             pidfile = Path(tmp) / 'pid'

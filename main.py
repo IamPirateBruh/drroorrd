@@ -1517,10 +1517,10 @@ async def probe_video(video_path: Path) -> Dict[str, Any]:
         "ffprobe", "-v", "quiet", "-print_format", "json",
         "-show_streams", "-show_format", str(video_path)
     ]
-    process = await asyncio.create_subprocess_exec(
-        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
-    )
-    stdout, _ = await process.communicate()
+    rc, stdout_text, err = await ve._capture(cmd, timeout=20)
+    if rc in (-1, -9):
+        raise RuntimeError(f"FFprobe failed: {err}")
+    stdout = stdout_text.encode("utf-8")
 
     info: Dict[str, Any] = {
         "width": 1280, "height": 720, "duration": 0.0, "fps": 0.0,
@@ -1600,11 +1600,8 @@ async def generate_thumbnail(video_path: Path, thumb_path: Path, duration_secs: 
         "-vframes", "1", "-vf", "scale=320:-2", "-q:v", "4",
         str(thumb_path)
     ]
-    process = await asyncio.create_subprocess_exec(
-        *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL
-    )
-    await process.wait()
-    return thumb_path.exists() and thumb_path.stat().st_size > 0
+    rc, _, _ = await ve._capture(cmd, timeout=20)
+    return rc == 0 and thumb_path.exists() and thumb_path.stat().st_size > 0
 
 # ------------------------------------------------------------------------------
 # 6. QUALITY-PRESERVING ENCODE PLAN + FFMPEG ENGINE
@@ -7301,7 +7298,30 @@ def build_multi_quality_plan(info: Dict[str, Any], ext: str, speed: str, keep_au
     return plan
 
 
-MULTI_VERIFY_TIMEOUT_SECONDS = 90
+MULTI_VERIFY_TIMEOUT_SECONDS = 45
+MULTI_VERIFY_CANCEL_GRACE_SECONDS = 5
+MULTI_METADATA_TIMEOUT_SECONDS = 25
+MULTI_THUMB_TIMEOUT_SECONDS = 25
+MULTI_NOTIFICATION_TIMEOUT_SECONDS = 8
+
+
+def _consume_background_task_result(task: asyncio.Task) -> None:
+    try:
+        task.result()
+    except asyncio.CancelledError:
+        pass
+    except Exception:
+        logger.warning("Late verification cleanup failed", exc_info=True)
+
+
+async def _multi_quality_notice(client: Client, chat_id: int, text: str) -> None:
+    # Reports are advisory. Telegram failures or a slow connection must not prevent
+    # a completed video from reaching the upload stage.
+    try:
+        await asyncio.wait_for(client.send_message(chat_id, text, parse_mode=ParseMode.DISABLED),
+                               timeout=MULTI_NOTIFICATION_TIMEOUT_SECONDS)
+    except Exception:
+        logger.warning("Could not send multi-quality verification notice", exc_info=True)
 
 
 async def multi_quality_job(
@@ -7416,7 +7436,7 @@ async def multi_quality_job(
                 try:
                     verify_task = asyncio.create_task(ve.verify_output(
                         source, info, output, plan, start_secs, clip_secs,
-                        snapshot, delay_ms, job, scaled_reference=True))
+                        snapshot, delay_ms, job, scaled_reference=True, quick=True))
                     try:
                         deadline = asyncio.get_running_loop().time() + MULTI_VERIFY_TIMEOUT_SECONDS
                         while not verify_task.done():
@@ -7430,20 +7450,50 @@ async def multi_quality_job(
                     finally:
                         if not verify_task.done():
                             verify_task.cancel()
-                            await asyncio.gather(verify_task, return_exceptions=True)
+                            verify_task.add_done_callback(_consume_background_task_result)
+                            # A verifier that fails to stop must not block every upload.
+                            done, _ = await asyncio.wait({verify_task}, timeout=MULTI_VERIFY_CANCEL_GRACE_SECONDS)
+                            if not done:
+                                logger.error("%sp verification did not stop after cancellation", quality)
                     report = qe.comparison_report(info, out_info, plan["policy"], checks,
                                                   src_bytes=int(lib.get("size", 0) * clip_secs / total) if total else 0,
                                                   out_bytes=output.stat().st_size)
-                    await client.send_message(chat_id, f"{quality}p\n{report}", parse_mode=ParseMode.DISABLED)
+                    await _multi_quality_notice(client, chat_id,
+                                                f"{quality}p (quick check: first second decoded; "
+                                                f"subtitle presence and visual metrics not checked)\n{report}")
                 except Exception as exc:
-                    logger.warning("%sp verification failed: %s", quality, exc, exc_info=True)
-                    await client.send_message(chat_id, f"⚠️ Could not verify the {quality}p output.")
+                    if not job.get("cancelled"):
+                        logger.warning("%sp verification failed: %s", quality, exc, exc_info=True)
+                        await _multi_quality_notice(client, chat_id,
+                                                    f"⚠️ Could not verify the {quality}p output; continuing to upload.")
                 finally:
-                    await cleanup_event_sticker(chat_id, job, "quality")
+                    try:
+                        await asyncio.wait_for(cleanup_event_sticker(chat_id, job, "quality"),
+                                               timeout=MULTI_NOTIFICATION_TIMEOUT_SECONDS)
+                    except Exception:
+                        logger.warning("Could not clean up quality sticker for %sp", quality, exc_info=True)
             if job.get("cancelled"):
                 break
-            width, height, duration = await get_video_metadata(output)
-            has_thumb = await generate_thumbnail(output, thumb, duration or clip_secs)
+            # This is a distinct stage; otherwise slow probe/thumbnail work leaves the
+            # last visible message stuck on "Checking" even though verification ended.
+            await safe_edit(status, f"📦 Preparing {quality}p for upload ({index + 1}/{len(qualities)})…", cancel=True)
+            width, height, duration = output_info["width"], quality, int(clip_secs)
+            try:
+                probed = await asyncio.wait_for(get_video_metadata(output), MULTI_METADATA_TIMEOUT_SECONDS)
+                if all(probed):
+                    width, height, duration = probed
+            except Exception:
+                logger.warning("Could not read %sp upload metadata; using expected dimensions", quality, exc_info=True)
+            if job.get("cancelled"):
+                break
+            try:
+                has_thumb = await asyncio.wait_for(generate_thumbnail(output, thumb, duration or clip_secs),
+                                                   MULTI_THUMB_TIMEOUT_SECONDS)
+            except Exception:
+                logger.warning("Could not create %sp thumbnail; uploading without one", quality, exc_info=True)
+                has_thumb = False
+            if job.get("cancelled"):
+                break
             send_name = quality_filename(session.get("multi_output_name") or orig_name, quality, send_ext)
             caption = caption_for_delivery(ve.build_caption(orig_name, height, plan["vlabel"], duration or clip_secs,
                                                             plan["audio_labels"]), send_name)
