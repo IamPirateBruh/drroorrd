@@ -555,16 +555,10 @@ async def probe_video(video_path: Path) -> Dict[str, Any]:
         "ffprobe", "-v", "quiet", "-print_format", "json",
         "-show_streams", "-show_format", str(video_path)
     ]
-    process = await asyncio.create_subprocess_exec(
-        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
-    )
-    try:
-        stdout, _ = await process.communicate()
-    except asyncio.CancelledError:
-        if process.returncode is None:
-            process.kill()
-        await process.wait()
-        raise
+    rc, stdout_text, err = await _capture(cmd, timeout=30)
+    if rc in (-1, -9):
+        raise RuntimeError(f"FFprobe failed: {err}")
+    stdout = stdout_text.encode("utf-8")
 
     info: Dict[str, Any] = {
         "width": 1280, "height": 720, "duration": 0.0, "fps": 0.0,
@@ -1287,18 +1281,11 @@ async def run_ffmpeg_job(cmd: list, job: Dict[str, Any], status_msg: Message, ti
 async def probe_raw(path: Path) -> Dict[str, Any]:
     cmd = ["ffprobe", "-v", "quiet", "-print_format", "json",
            "-show_format", "-show_streams", "-show_chapters", str(path)]
-    process = await asyncio.create_subprocess_exec(
-        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
-    )
+    rc, out, err = await _capture(cmd, timeout=30)
+    if rc in (-1, -9):
+        raise RuntimeError(f"FFprobe failed: {err}")
     try:
-        out, _ = await process.communicate()
-    except asyncio.CancelledError:
-        if process.returncode is None:
-            process.kill()
-        await process.wait()
-        raise
-    try:
-        return json.loads(out.decode("utf-8"))
+        return json.loads(out)
     except Exception:
         return {}
 
@@ -1963,11 +1950,19 @@ def track_stems(kind: str, tracks: list) -> list:
 # OUTPUT VERIFICATION (completeness, playability, A/V sync, subtitles, metrics, lossless frame check)
 # ==============================================================================
 async def _capture(cmd: list, timeout: float = 120) -> Tuple[int, str, str]:
+    """Capture a subprocess while keeping its pipes draining during termination.
+
+    Waiting on a killed child without draining stdout/stderr can hang forever when
+    the pipe buffer is full. Shield the communication task so timeout/cancellation
+    can kill the process and still drain and reap it.
+    """
     proc = None
+    communication = None
     try:
         proc = await asyncio.create_subprocess_exec(
             *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-        out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        communication = asyncio.create_task(proc.communicate())
+        out, err = await asyncio.wait_for(asyncio.shield(communication), timeout=timeout)
         return proc.returncode, out.decode("utf-8", errors="ignore"), err.decode("utf-8", errors="ignore")
     except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
         if proc is not None:
@@ -1976,20 +1971,28 @@ async def _capture(cmd: list, timeout: float = 120) -> Tuple[int, str, str]:
                     proc.kill()
                 except ProcessLookupError:
                     pass
-            await proc.wait()
+            if communication is not None:
+                try:
+                    await asyncio.wait_for(asyncio.shield(communication), timeout=5)
+                except asyncio.TimeoutError:
+                    # A descendant holding a pipe open must not hold the whole job.
+                    communication.cancel()
+                    transport = getattr(proc, "_transport", None)
+                    if transport is not None:
+                        transport.close()
         if isinstance(exc, asyncio.CancelledError):
             raise
         return -9, "", "timeout"
     except Exception as e:
         return -1, "", str(e)
 
-async def decode_check(path: Path, duration: float) -> Tuple[bool, str]:
+async def decode_check(path: Path, duration: float, quick: bool = False) -> Tuple[bool, str]:
     """Decode a few seconds at the start / middle / end. Any decoder error means the file is not safely playable."""
     errors = []
-    points = [0.0] if duration < 8 else [0.0, duration / 2, max(duration - 3.0, 0)]
+    points = [0.0] if quick or duration < 8 else [0.0, duration / 2, max(duration - 3.0, 0)]
     for t in points:
-        rc, _, err = await _capture(["ffmpeg", "-v", "error", "-nostdin", "-ss", f"{t:.2f}", "-t", "2",
-                                     "-i", str(path), "-map", "0:v:0", "-f", "null", "-"], 90)
+        rc, _, err = await _capture(["ffmpeg", "-v", "error", "-nostdin", "-ss", f"{t:.2f}", "-t", "1" if quick else "2",
+                                     "-threads", "1" if quick else "0", "-i", str(path), "-map", "0:v:0", "-f", "null", "-"], 90)
         if rc != 0 or err.strip():
             errors.append(err.strip()[:160] or f"rc={rc}")
     return (not errors), "; ".join(errors[:2])
@@ -2086,8 +2089,9 @@ async def lossless_frame_check(src: Path, vf: str, pix_fmt: str, out: Path, star
 
 async def verify_output(src_path: Path, src_info: Dict[str, Any], out_path: Path, plan: Dict[str, Any], start_secs: float,
                         clip_secs: float, srt_path: Optional[Path], delay_ms: int, job: Dict[str, Any],
-                        sub_band: str = "bottom", scaled_reference: bool = False) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    """Runs every post-encode check. Returns (output probe info, checks dict for quality_engine.comparison_report)."""
+                        sub_band: str = "bottom", scaled_reference: bool = False,
+                        quick: bool = False) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Probe and check output; quick mode samples only its first second and skips expensive metrics."""
     out_info = await probe_video(out_path)
     raw = await probe_raw(out_path)
     pol = plan["policy"]
@@ -2113,13 +2117,16 @@ async def verify_output(src_path: Path, src_info: Dict[str, Any], out_path: Path
             checks["av_sync_ok"] = None
     except Exception:
         checks["av_sync_ok"] = None
-    play_ok, play_err = await decode_check(out_path, out_info["duration"])
+    if quick:
+        play_ok, play_err = await decode_check(out_path, out_info["duration"], quick=True)
+    else:
+        play_ok, play_err = await decode_check(out_path, out_info["duration"])
     checks["playable"] = play_ok
     checks["decode_errors"] = play_err
     errs = (job.get("ffmpeg_stderr") or "").strip()
     checks["ffmpeg_warnings"] = len(errs.splitlines()) if errs else 0
 
-    if srt_path is not None and qe.metric_filters_available().get("psnr"):
+    if not quick and srt_path is not None and qe.metric_filters_available().get("psnr"):
         times, _ = sample_cue_times(srt_path, start_secs, clip_secs, delay_ms)
         if times:
             hits, total = await subtitle_presence(src_path, out_path, start_secs, times, sub_band, reference_size)
@@ -2127,12 +2134,12 @@ async def verify_output(src_path: Path, src_info: Dict[str, Any], out_path: Path
                                        (f"DETECTED ({hits}/{total} sampled cues)" if hits else f"NOT DETECTED (0/{total})"))
         else:
             checks["subtitle_text"] = "NOT VERIFIED (no sample cue in this clip)"
-    if qe.QUALITY_METRICS and qe.metric_filters_available().get("ssim"):
+    if not quick and qe.QUALITY_METRICS and qe.metric_filters_available().get("ssim"):
         res = await ssim_psnr_samples(src_path, out_path, start_secs, clip_secs, "top" if sub_band != "top" else "bottom", reference_size)
         if res:
             psnr_txt = ">99 dB" if res[1] >= 99.9 else f"{res[1]:.1f} dB"
             checks["quality_text"] = f"SSIM {res[0]:.4f} | PSNR {psnr_txt} ({res[2]} sample(s), subtitle-free area" + (", scaled source" if reference_size else "") + ")"
-    if pol.lossless and job.get("vf_info"):
+    if not quick and pol.lossless and job.get("vf_info"):
         secs = min(qe.QUALITY_LOSSLESS_CHECK_SECS, clip_secs)
         ok, n = await lossless_frame_check(src_path, job["vf_info"]["vf"], pol.pix_fmt, out_path, start_secs, secs)
         checks["lossless_text"] = ("NOT VERIFIED" if ok is None else

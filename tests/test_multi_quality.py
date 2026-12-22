@@ -196,6 +196,74 @@ class SequentialDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.commits), 3)
         self.assertEqual(self.job['outcome'], 'completed')
 
+    async def test_quick_check_and_notice_failure_do_not_prevent_upload(self):
+        seen = []
+        async def verify(*args, **kwargs):
+            seen.append(kwargs)
+            return ({}, {})
+        async def send(chat, text, **kwargs):
+            if 'quick check:' in text:
+                raise RuntimeError('report unavailable')
+            return Message()
+        self.client.send_message = AsyncMock(side_effect=send)
+        with patch.object(main.qe, 'QUALITY_VERIFY', True), \
+             patch.object(main.ve, 'verify_output', side_effect=verify), \
+             patch.object(main.qe, 'comparison_report', return_value='report'):
+            await self.run_batch()
+        self.assertEqual(len(seen), 3)
+        self.assertTrue(all(x['quick'] and x['scaled_reference'] for x in seen))
+        self.assertEqual(len(self.commits), 3)
+        self.assertEqual(self.job['outcome'], 'completed')
+
+    async def test_upload_preparation_timeouts_continue_and_show_stage(self):
+        async def stuck(*args, **kwargs):
+            await asyncio.Event().wait()
+        with patch.object(main, 'MULTI_METADATA_TIMEOUT_SECONDS', 0.01), \
+             patch.object(main, 'MULTI_THUMB_TIMEOUT_SECONDS', 0.01), \
+             patch.object(main, 'get_video_metadata', side_effect=stuck), \
+             patch.object(main, 'generate_thumbnail', side_effect=stuck), \
+             patch.object(main, 'safe_edit', new=AsyncMock()) as status:
+            await self.run_batch()
+        self.assertEqual(len(self.commits), 3)
+        self.assertEqual(self.job['outcome'], 'completed')
+        messages = [call.args[1] for call in status.await_args_list]
+        self.assertTrue(any('Preparing 1080p for upload' in value for value in messages))
+        self.assertTrue(any('Uploading 1080p' in value for value in messages))
+
+    async def test_stubborn_verifier_cannot_stall_delivery(self):
+        release = asyncio.Event()
+        started = []
+        async def stuck(*args, **kwargs):
+            started.append(True)
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                await release.wait()
+        try:
+            with patch.object(main.qe, 'QUALITY_VERIFY', True), \
+                 patch.object(main, 'MULTI_VERIFY_TIMEOUT_SECONDS', 0.01), \
+                 patch.object(main, 'MULTI_VERIFY_CANCEL_GRACE_SECONDS', 0.01), \
+                 patch.object(main.ve, 'verify_output', side_effect=stuck):
+                await asyncio.wait_for(self.run_batch(), 2)
+            self.assertEqual(len(started), 3)
+            self.assertEqual(len(self.commits), 3)
+            self.assertEqual(self.job['outcome'], 'completed')
+        finally:
+            release.set()
+            await asyncio.sleep(0)
+
+    async def test_cancellation_during_verify_does_not_upload(self):
+        async def cancel(*args, **kwargs):
+            self.job['cancelled'] = True
+            await asyncio.Event().wait()
+        with patch.object(main.qe, 'QUALITY_VERIFY', True), \
+             patch.object(main, 'MULTI_VERIFY_TIMEOUT_SECONDS', 0.05), \
+             patch.object(main.ve, 'verify_output', side_effect=cancel):
+            await self.run_batch()
+        self.assertEqual(self.events, [('render', 1080)])
+        self.assertEqual(self.commits, [])
+        self.assertEqual(self.job['outcome'], 'cancelled')
+
     async def test_partial_failure_retries_only_undelivered_versions(self):
         calls = []
         async def render(**kwargs):
