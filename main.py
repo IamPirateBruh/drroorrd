@@ -30,7 +30,7 @@ from typing import Dict, Any, Optional, Tuple
 
 import video_engine as ve
 import quality_engine as qe
-from multi_quality import available_qualities, validate_qualities, quality_filename
+from multi_quality import available_qualities, validate_qualities, quality_filename, downscale_video_args
 from bot_settings import POSITIONS, validate_backup, validate_watermark
 from intro_markup import parse_intro_markup, render_intro_markup
 
@@ -7491,7 +7491,8 @@ async def downscale_hardcoded_video(source: Path, output: Path, quality: int,
     cmd = ["ffmpeg", "-y", "-hide_banner", "-nostdin", "-loglevel", "warning", "-nostats",
            "-progress", "pipe:1", "-i", str(source.resolve()), "-map", "0:v:0",
            "-map", "0:a?", "-map", "0:s?", "-dn", "-map_chapters", "-1",
-           "-vf", f"scale=-2:{quality}:flags=lanczos", *plan["vargs"], "-c:a", "copy", "-c:s", "copy"]
+           "-vf", f"scale=-2:{quality}:flags=lanczos", *downscale_video_args(plan, quality),
+           "-c:a", "copy", "-c:s", "copy"]
     if plan.get("faststart"):
         cmd += ["-movflags", "+faststart"]
     cmd.append(str(output.resolve()))
