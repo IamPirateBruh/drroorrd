@@ -5,7 +5,12 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
+import time
+import json
+import errno
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -60,227 +65,333 @@ class SequentialDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         root = Path(self.tmp.name)
-        self.src = root / 'source.mkv'
-        self.src.write_bytes(b'source')
-        self.srt = root / 'source.srt'
-        self.srt.write_text('original subtitle')
-        self.lib = {'path': str(self.src), 'name': 'Movie.1080p.mkv', 'size': 6,
-                    'info': {'width': 1920, 'height': 1080, 'duration': 10,
-                             'audio': [], 'subs': [], 'fps': 24}}
-        self.job = {'cancelled': False, 'outcome': 'failed', 'retry_spec': {'kind': 'hardcode', 'qualities': [1080, 720, 480]}}
+        self.library = root / 'library'; self.library.mkdir()
+        self.output_dir = root / 'outputs'; self.output_dir.mkdir()
+        self.src = self.library / '7_100.mkv'; self.src.write_bytes(b'raw video')
+        self.srt = root / 'source.srt'; self.srt.write_text('original subtitle')
+        self.info = {'width': 1920, 'height': 1080, 'duration': 10, 'audio': [], 'subs': [], 'fps': 24}
+        self.lib = {'path': str(self.src), 'name': 'Movie.1080p.mkv', 'size': self.src.stat().st_size,
+                    'info': self.info, 'expires': time.time() + 3600, 'added': time.time(), 'raw': {}}
+        self.job = {'cancelled': False, 'outcome': 'failed', 'retry_spec': {
+            'kind': 'hardcode', 'qualities': [1080, 720, 480], 'source_path': str(self.src)}}
         self.client = SimpleNamespace(send_message=AsyncMock(return_value=Message()))
-        self.events = []
-        self.commits = []
+        self.events, self.commits = [], []
         self.patches = [
-            patch.object(main, 'OUTPUT_DIR', root),
-            patch.object(main, 'lib_get', return_value=self.lib),
+            patch.object(main, 'OUTPUT_DIR', self.output_dir), patch.object(main, 'LIBRARY_DIR', self.library),
+            patch.dict(main.LIBRARY, {7: self.lib}, clear=True), patch.dict(main.JOBS, {}, clear=True),
             patch.object(main, 'access_check', return_value=(True, '')),
             patch.object(main, 'access_commit', side_effect=lambda *a: self.commits.append(a)),
             patch.object(main, 'ENCODE_SEM', asyncio.Semaphore(1)),
-            patch.object(main, 'build_plan', return_value={'policy': object(), 'a_total': 0, 'audio_labels': [], 'vlabel': 'H.264'}),
+            patch.object(main, 'build_plan', return_value={'policy': object(), 'a_total': 0,
+                         'audio_labels': [], 'vlabel': 'H.264', 'vargs': ['-c:v', 'libx264'], 'faststart': False}),
             patch.object(main.qe, 'estimate_output_bytes', return_value=1024),
-            patch.object(main.qe, 'QUALITY_VERIFY', False),
             patch.object(main, 'send_event_sticker', new=AsyncMock()),
             patch.object(main, 'cleanup_event_sticker', new=AsyncMock()),
-            patch.object(main, 'finish_job', new=AsyncMock()),
-            patch.object(main, 'safe_edit', new=AsyncMock()),
-            patch.object(main, 'get_video_metadata', new=AsyncMock(return_value=(1280, 720, 10))),
-            patch.object(main, 'generate_thumbnail', new=AsyncMock(return_value=False)),
+            patch.object(main, 'finish_job', new=AsyncMock()), patch.object(main, 'safe_edit', new=AsyncMock()),
+            patch.object(main.ve, 'probe_video', new=AsyncMock(return_value=dict(self.info))),
+            patch.object(main.ve, 'probe_raw', new=AsyncMock(return_value={'streams': []})),
             patch.object(main.ve, 'build_caption', return_value='caption'),
-            patch.object(main, 'dashboard_history_set_retry', side_effect=lambda job, spec: job.update(retry_spec=spec)),
+            patch.object(main, 'dashboard_history_set_retry', side_effect=lambda job, spec: job.update(retry_spec=dict(spec))),
             patch.object(main, 'convert_srt_to_ass', side_effect=lambda src, dst, **kw: dst.write_text(src.read_text())),
         ]
         for p in self.patches:
-            p.start()
-            self.addCleanup(p.stop)
+            p.start(); self.addCleanup(p.stop)
 
     def session(self):
         return {'srt_path': self.srt, 'speed': 'fast', 'delay_ms': 0,
                 'keep_audio': set(), 'keep_subs': set(), 'style_snapshot': {'size': 48},
                 'watermark_snapshot': 'brand'}
 
-    async def run_batch(self, upload_behavior='success'):
-        previous = []
-        async def render(**kwargs):
-            output = kwargs['output_path']
-            # The preceding output must be gone before the next encoding begins.
-            self.assertTrue(all(not path.exists() for path in previous))
+    async def run_batch(self, upload_behavior='success', qualities=(480, 1080, 720), session=None, allow_raw=False):
+        async def hardcode(**kwargs):
+            self.assertEqual(kwargs['video_path'], self.src)
+            self.assertTrue(self.src.exists())
             self.assertEqual(Path(kwargs['job']['multi_ass']).read_text(), 'original subtitle')
-            self.events.append(('render', kwargs['job']['target_height']))
-            output.write_bytes(b'rendered')
-            previous.append(output)
+            self.events.append(('hardcode', kwargs['job']['target_height']))
+            kwargs['output_path'].write_bytes(b'hardcoded master')
+            return True, 'ok'
+
+        async def downscale(source, output, quality, plan, clip_secs, status, job):
+            if not allow_raw:
+                self.assertFalse(self.src.exists(), 'raw input should be deleted after master registration')
+            self.assertEqual(source, Path(main.LIBRARY[7]['path']))
+            self.assertEqual(source.read_bytes(), b'hardcoded master')
+            self.assertFalse(output.exists(), 'previous temporary quality was not cleaned')
+            self.events.append(('downscale', quality))
+            output.write_bytes(b'downscaled')
             return True, 'ok'
 
         async def upload(client, chat_id, path, send_name, *args, **kwargs):
             self.assertTrue(path.exists())
             self.events.append(('upload', send_name))
-            # A later Telegram subtitle upload must not change the frozen batch.
-            self.srt.write_text('changed subtitle')
+            if len([x for x in self.events if x[0] == 'upload']) == 1:
+                self.assertTrue(self.src.exists(), 'raw source was removed before upload completed')
             if upload_behavior == 'cancel':
                 self.job['cancelled'] = True
                 return False
+            if upload_behavior == 'second_failure':
+                return len([x for x in self.events if x[0] == 'upload']) != 2
             return upload_behavior != 'failure'
 
-        with patch.object(main, 'hardcode_video_ffmpeg', side_effect=render), \
-             patch.object(main, 'upload_result', side_effect=upload):
-            await main.multi_quality_job(self.client, 7, 7, self.session(), 0, None,
-                                         self.job, [480, 1080, 720])
-        return previous
+        with patch.object(main, 'hardcode_video_ffmpeg', side_effect=hardcode) as encode, \
+             patch.object(main, 'downscale_hardcoded_video', side_effect=downscale) as scale, \
+             patch.object(main, 'upload_result', side_effect=upload), \
+             patch.object(main.ve, 'verify_output', side_effect=AssertionError('unexpected verification')):
+            await main.multi_quality_job(self.client, 7, 7, session or self.session(), 0, None,
+                                         self.job, list(qualities))
+        return encode, scale
 
-    async def test_render_upload_delete_each_in_descending_order(self):
-        outputs = await self.run_batch()
-        self.assertEqual(self.events, [('render', 1080), ('upload', 'Movie.1080p.mkv'),
-                                       ('render', 720), ('upload', 'Movie.720p.mkv'),
-                                       ('render', 480), ('upload', 'Movie.480p.mkv')])
-        self.assertTrue(all(not path.exists() for path in outputs))
-        self.assertEqual(len(self.commits), 3)
-        self.assertEqual(self.job['outcome'], 'completed')
+    async def test_hardcode_once_then_upload_downscale_and_retain(self):
+        before = time.time()
+        encode, scale = await self.run_batch()
+        self.assertEqual(encode.await_count, 1)
+        self.assertEqual(scale.await_count, 2)
+        self.assertEqual(self.events, [('hardcode', 1080), ('upload', 'Movie.1080p.mkv'),
+                                       ('downscale', 720), ('upload', 'Movie.720p.mkv'),
+                                       ('downscale', 480), ('upload', 'Movie.480p.mkv')])
+        entry = main.LIBRARY[7]
+        self.assertFalse(self.src.exists())
+        self.assertTrue(Path(entry['path']).is_file())
+        self.assertTrue(entry['hardcoded_master'])
+        self.assertLessEqual(entry['expires'], time.time() + 12 * 3600)
+        self.assertGreaterEqual(entry['expires'], before + 12 * 3600)
         self.assertEqual(self.job['retry_spec']['qualities'], [])
-        self.assertFalse(list(Path(self.tmp.name).glob('multi_*')))
+        self.assertEqual(len(self.commits), 3)
+        self.assertEqual(self.job['outcome'], 'completed')
+        self.assertFalse(list(self.output_dir.glob('multi_*')))
+        self.assertTrue(json.loads(main.library_meta_path(7).read_text())['hardcoded_master'])
+        old_expiry = entry['expires']; main.lib_touch(7, 600)
+        self.assertEqual(entry['expires'], old_expiry)
 
-    async def test_upload_failure_does_not_start_next_render(self):
-        outputs = await self.run_batch('failure')
-        self.assertEqual(self.events, [('render', 1080), ('upload', 'Movie.1080p.mkv')])
-        self.assertFalse(outputs[0].exists())
-        self.assertEqual(self.commits, [])
+    async def test_upload_failure_and_cancellation_keep_raw(self):
+        for mode in ('failure', 'cancel'):
+            with self.subTest(mode=mode):
+                self.job['cancelled'] = False
+                self.events.clear(); self.commits.clear()
+                await self.run_batch(mode)
+                self.assertTrue(self.src.exists())
+                self.assertIs(main.LIBRARY[7], self.lib)
+                self.assertEqual(self.events, [('hardcode', 1080), ('upload', 'Movie.1080p.mkv')])
+                self.assertEqual(self.commits, [])
+                self.assertEqual(self.job['outcome'], 'cancelled' if mode == 'cancel' else 'failed')
+
+    async def test_partial_failure_keeps_master_and_retry_for_remaining(self):
+        await self.run_batch('second_failure')
+        self.assertFalse(self.src.exists())
+        self.assertTrue(Path(main.LIBRARY[7]['path']).exists())
+        self.assertEqual(self.job['retry_spec']['qualities'], [720, 480])
+        self.assertTrue(self.job['retry_spec']['burned_source'])
+        self.assertEqual(self.job['retry_spec']['source_path'], main.LIBRARY[7]['path'])
+        self.assertEqual(len(self.commits), 1)
         self.assertEqual(self.job['outcome'], 'failed')
-        self.assertEqual(self.job['retry_spec']['qualities'], [1080, 720, 480])
 
-    async def test_cancellation_does_not_start_next_render(self):
-        outputs = await self.run_batch('cancel')
-        self.assertEqual(self.events, [('render', 1080), ('upload', 'Movie.1080p.mkv')])
-        self.assertFalse(outputs[0].exists())
-        self.assertEqual(self.commits, [])
-        self.assertEqual(self.job['outcome'], 'cancelled')
+    async def test_first_selected_720p_becomes_master(self):
+        master_info = dict(self.info, width=1280, height=720)
+        with patch.object(main.ve, 'probe_video', new=AsyncMock(return_value=master_info)):
+            encode, scale = await self.run_batch(qualities=(720, 480))
+        self.assertEqual(encode.await_count, 1)
+        self.assertEqual(scale.await_count, 1)
+        self.assertEqual(self.events, [('hardcode', 720), ('upload', 'Movie.720p.mkv'),
+                                       ('downscale', 480), ('upload', 'Movie.480p.mkv')])
+        self.assertEqual(main.LIBRARY[7]['info']['height'], 720)
+        self.assertFalse(self.src.exists())
 
-
-    async def test_custom_name_used_for_every_quality(self):
-        original_session = self.session
-        self.session = lambda: dict(original_session(), multi_output_name='Custom.1080p.mkv')
-        await self.run_batch()
-        uploads = [event[1] for event in self.events if event[0] == 'upload']
-        self.assertEqual(uploads, ['Custom.1080p.mkv', 'Custom.720p.mkv', 'Custom.480p.mkv'])
-
-    async def test_watermark_appearance_is_frozen_for_the_batch(self):
-        cfg = {'text': 'Brand', 'color': '#FF0000', 'position': 'top-right', 'size': 55}
-        original_session = self.session
-        self.session = lambda: dict(original_session(), watermark_snapshot='Brand', watermark_style_snapshot=cfg.copy())
-        seen = []
-        async def render(**kwargs):
-            self.assertEqual(len(seen), 1)
-            cfg['size'] = 12
-            kwargs['output_path'].write_bytes(b'video')
-            return True, 'ok'
-        def prepare(src, dst, **kwargs):
-            seen.append(copy.deepcopy(kwargs['watermark_style']))
-            dst.write_text(src.read_text())
-        with patch.object(main, 'convert_srt_to_ass', side_effect=prepare), \
-             patch.object(main, 'hardcode_video_ffmpeg', side_effect=render), \
-             patch.object(main, 'upload_result', new=AsyncMock(return_value=True)):
-            await main.multi_quality_job(self.client, 7, 7, self.session(), 0, None, self.job, [1080, 720, 480])
-        self.assertEqual(seen[0]['size'], 55)
-        self.assertEqual(self.job['outcome'], 'completed')
-
-    async def test_verification_timeout_does_not_block_other_qualities(self):
-        cancelled = []
-        async def stuck(*args, **kwargs):
-            try:
-                await asyncio.Event().wait()
-            finally:
-                cancelled.append(True)
-        with patch.object(main.qe, 'QUALITY_VERIFY', True), \
-             patch.object(main, 'MULTI_VERIFY_TIMEOUT_SECONDS', 0.01), \
-             patch.object(main.ve, 'verify_output', side_effect=stuck):
+    async def test_metadata_failure_leaves_original_and_records_delivery(self):
+        with patch.object(main.ve, 'probe_video', side_effect=RuntimeError('ffprobe failed')):
             await self.run_batch()
-        self.assertEqual(len(cancelled), 3)
-        self.assertEqual(len(self.commits), 3)
-        self.assertEqual(self.job['outcome'], 'completed')
-
-    async def test_quick_check_and_notice_failure_do_not_prevent_upload(self):
-        seen = []
-        async def verify(*args, **kwargs):
-            seen.append(kwargs)
-            return ({}, {})
-        async def send(chat, text, **kwargs):
-            if 'quick check:' in text:
-                raise RuntimeError('report unavailable')
-            return Message()
-        self.client.send_message = AsyncMock(side_effect=send)
-        with patch.object(main.qe, 'QUALITY_VERIFY', True), \
-             patch.object(main.ve, 'verify_output', side_effect=verify), \
-             patch.object(main.qe, 'comparison_report', return_value='report'):
-            await self.run_batch()
-        self.assertEqual(len(seen), 3)
-        self.assertTrue(all(x['quick'] and x['scaled_reference'] for x in seen))
-        self.assertEqual(len(self.commits), 3)
-        self.assertEqual(self.job['outcome'], 'completed')
-
-    async def test_upload_preparation_timeouts_continue_and_show_stage(self):
-        async def stuck(*args, **kwargs):
-            await asyncio.Event().wait()
-        with patch.object(main, 'MULTI_METADATA_TIMEOUT_SECONDS', 0.01), \
-             patch.object(main, 'MULTI_THUMB_TIMEOUT_SECONDS', 0.01), \
-             patch.object(main, 'get_video_metadata', side_effect=stuck), \
-             patch.object(main, 'generate_thumbnail', side_effect=stuck), \
-             patch.object(main, 'safe_edit', new=AsyncMock()) as status:
-            await self.run_batch()
-        self.assertEqual(len(self.commits), 3)
-        self.assertEqual(self.job['outcome'], 'completed')
-        messages = [call.args[1] for call in status.await_args_list]
-        self.assertTrue(any('Preparing 1080p for upload' in value for value in messages))
-        self.assertTrue(any('Uploading 1080p' in value for value in messages))
-
-    async def test_stubborn_verifier_cannot_stall_delivery(self):
-        release = asyncio.Event()
-        started = []
-        async def stuck(*args, **kwargs):
-            started.append(True)
-            try:
-                await asyncio.Event().wait()
-            except asyncio.CancelledError:
-                await release.wait()
-        try:
-            with patch.object(main.qe, 'QUALITY_VERIFY', True), \
-                 patch.object(main, 'MULTI_VERIFY_TIMEOUT_SECONDS', 0.01), \
-                 patch.object(main, 'MULTI_VERIFY_CANCEL_GRACE_SECONDS', 0.01), \
-                 patch.object(main.ve, 'verify_output', side_effect=stuck):
-                await asyncio.wait_for(self.run_batch(), 2)
-            self.assertEqual(len(started), 3)
-            self.assertEqual(len(self.commits), 3)
-            self.assertEqual(self.job['outcome'], 'completed')
-        finally:
-            release.set()
-            await asyncio.sleep(0)
-
-    async def test_cancellation_during_verify_does_not_upload(self):
-        async def cancel(*args, **kwargs):
-            self.job['cancelled'] = True
-            await asyncio.Event().wait()
-        with patch.object(main.qe, 'QUALITY_VERIFY', True), \
-             patch.object(main, 'MULTI_VERIFY_TIMEOUT_SECONDS', 0.05), \
-             patch.object(main.ve, 'verify_output', side_effect=cancel):
-            await self.run_batch()
-        self.assertEqual(self.events, [('render', 1080)])
-        self.assertEqual(self.commits, [])
-        self.assertEqual(self.job['outcome'], 'cancelled')
-
-    async def test_partial_failure_retries_only_undelivered_versions(self):
-        calls = []
-        async def render(**kwargs):
-            kwargs['output_path'].write_bytes(b'video')
-            return True, 'ok'
-        async def upload(*args, **kwargs):
-            calls.append(args[3])
-            return len(calls) == 1
-        with patch.object(main, 'hardcode_video_ffmpeg', side_effect=render), \
-             patch.object(main, 'upload_result', side_effect=upload):
-            await main.multi_quality_job(self.client, 7, 7, self.session(), 0, None,
-                                         self.job, [1080, 720, 480])
-        self.assertEqual(calls, ['Movie.1080p.mkv', 'Movie.720p.mkv'])
+        self.assertTrue(self.src.exists())
+        self.assertIs(main.LIBRARY[7], self.lib)
         self.assertEqual(len(self.commits), 1)
         self.assertEqual(self.job['retry_spec']['qualities'], [720, 480])
         self.assertEqual(self.job['outcome'], 'failed')
-        self.assertFalse(list(Path(self.tmp.name).glob('multi_*')))
+        self.assertIn('original was retained', self.job['error'])
+
+    async def test_metadata_runs_only_after_first_upload(self):
+        async def probe(path):
+            self.assertIn(('upload', 'Movie.1080p.mkv'), self.events)
+            self.assertTrue(self.src.exists())
+            return dict(self.info)
+        with patch.object(main.ve, 'probe_video', side_effect=probe):
+            await self.run_batch()
+        self.assertEqual(self.job['outcome'], 'completed')
+
+    async def test_cancellation_during_metadata_keeps_raw(self):
+        async def probe(path):
+            self.job['cancelled'] = True
+            return dict(self.info)
+        with patch.object(main.ve, 'probe_video', side_effect=probe):
+            await self.run_batch()
+        self.assertTrue(self.src.exists())
+        self.assertEqual(self.job['outcome'], 'cancelled')
+        self.assertEqual(self.job['retry_spec']['qualities'], [720, 480])
+        self.assertEqual(len(self.commits), 1)
+
+    async def test_library_write_failure_never_deletes_original(self):
+        with patch.object(main, 'persist_library_entry', side_effect=OSError('disk error')):
+            await self.run_batch()
+        self.assertTrue(self.src.exists())
+        self.assertEqual(main.LIBRARY[7]['path'], str(self.src))
+        self.assertEqual(len(self.commits), 1)
+        self.assertEqual(self.job['outcome'], 'failed')
+
+    async def test_raw_delete_failure_does_not_lose_master(self):
+        original_unlink = Path.unlink
+        def guarded(path, *args, **kwargs):
+            if path == self.src:
+                raise PermissionError('cannot delete')
+            return original_unlink(path, *args, **kwargs)
+        with patch.object(Path, 'unlink', guarded):
+            await self.run_batch(allow_raw=True)
+        self.assertTrue(self.src.exists())
+        self.assertTrue(Path(main.LIBRARY[7]['path']).exists())
+        self.assertEqual(self.job['outcome'], 'completed')
+        self.assertTrue(any('original could not be deleted' in str(c.args) for c in self.client.send_message.await_args_list))
+
+    async def test_custom_name_and_single_quality(self):
+        sess = dict(self.session(), multi_output_name='Custom.1080p.mkv')
+        await self.run_batch(qualities=(1080,), session=sess)
+        self.assertEqual(self.events, [('hardcode', 1080), ('upload', 'Custom.1080p.mkv')])
+        self.assertEqual(main.LIBRARY[7]['name'], 'Custom.1080p.mkv')
+        self.assertFalse(self.src.exists())
+
+    async def test_retained_master_restores_and_remains_time_limited(self):
+        await self.run_batch()
+        saved = dict(main.LIBRARY[7]); main.LIBRARY.clear()
+        self.assertEqual(await main.restore_library(), 1)
+        self.assertTrue(main.LIBRARY[7]['hardcoded_master'])
+        self.assertEqual(main.LIBRARY[7]['path'], saved['path'])
+        self.assertEqual(main.LIBRARY[7]['expires'], saved['expires'])
+
+    async def test_cross_volume_promotion_keeps_raw_until_copy_committed(self):
+        output = self.output_dir / 'master.mkv'; output.write_bytes(b'master')
+        original_replace = os.replace
+        def replace(src, dst):
+            if Path(src) == output:
+                raise OSError(errno.EXDEV, 'different filesystem')
+            return original_replace(src, dst)
+        with patch.object(main.os, 'replace', side_effect=replace):
+            master, removed = await main.promote_hardcoded_master(7, self.src, output,
+                                                                   'Movie.1080p.mkv', self.info, {})
+        self.assertTrue(removed)
+        self.assertFalse(self.src.exists())
+        self.assertEqual(master.read_bytes(), b'master')
+        self.assertFalse(output.exists())
+
+    async def test_cross_volume_copy_is_nonblocking_and_cancellation_keeps_raw(self):
+        output = self.output_dir / 'master.mkv'; output.write_bytes(b'master')
+        original_replace = os.replace
+        original_copy = shutil.copy2
+        started, release = threading.Event(), threading.Event()
+        def replace(src, dst):
+            if Path(src) == output:
+                raise OSError(errno.EXDEV, 'different filesystem')
+            return original_replace(src, dst)
+        def copy(src, dst):
+            started.set()
+            if not release.wait(2):
+                raise TimeoutError('test copy not released')
+            return original_copy(src, dst)
+        with patch.object(main.os, 'replace', side_effect=replace), \
+             patch.object(main.shutil, 'copy2', side_effect=copy):
+            task = asyncio.create_task(main.promote_hardcoded_master(7, self.src, output,
+                                          'Movie.1080p.mkv', self.info, {}, self.job))
+            try:
+                self.assertTrue(await asyncio.to_thread(started.wait, 1))
+                self.assertFalse(task.done())
+                self.assertTrue(self.src.exists())
+                self.job['cancelled'] = True
+            finally:
+                release.set()
+            with self.assertRaisesRegex(RuntimeError, 'cancelled'):
+                await task
+        self.assertTrue(self.src.exists())
+        self.assertTrue(output.exists())
+        self.assertEqual(list(self.library.glob('7_web_*')), [])
+        self.assertIs(main.LIBRARY[7], self.lib)
+
+    async def test_cross_volume_copy_does_not_delete_replaced_input(self):
+        output = self.output_dir / 'master.mkv'; output.write_bytes(b'master')
+        replacement = self.library / '7_200.mkv'; replacement.write_bytes(b'new source')
+        original_replace, original_copy = os.replace, shutil.copy2
+        started, release = threading.Event(), threading.Event()
+        def replace(src, dst):
+            if Path(src) == output:
+                raise OSError(errno.EXDEV, 'different filesystem')
+            return original_replace(src, dst)
+        def copy(src, dst):
+            started.set(); release.wait(2)
+            return original_copy(src, dst)
+        with patch.object(main.os, 'replace', side_effect=replace), \
+             patch.object(main.shutil, 'copy2', side_effect=copy):
+            task = asyncio.create_task(main.promote_hardcoded_master(7, self.src, output,
+                                          'Movie.1080p.mkv', self.info, {}, self.job))
+            try:
+                self.assertTrue(await asyncio.to_thread(started.wait, 1))
+                main.LIBRARY[7] = dict(self.lib, path=str(replacement))
+            finally:
+                release.set()
+            with self.assertRaisesRegex(RuntimeError, 'no longer the active'):
+                await task
+        self.assertTrue(self.src.exists())
+        self.assertTrue(replacement.exists())
+        self.assertTrue(output.exists())
+        self.assertEqual(main.LIBRARY[7]['path'], str(replacement))
+        self.assertEqual(list(self.library.glob('7_web_*')), [])
+
+    async def test_downscale_watchdog_kills_stalled_process(self):
+        job = {'cancelled': False}
+        with patch.object(main.ve.UI, 'simple', new=AsyncMock()):
+            ok, reason = await asyncio.wait_for(main.ve.run_ffmpeg_job(
+                [sys.executable, '-c', 'import time;time.sleep(60)'], job, Message(),
+                'Downscaling to 720p', 10, stall_timeout=0.1), 2)
+        self.assertFalse(ok)
+        self.assertEqual(reason, 'stalled')
+        self.assertIsNone(job['proc'])
+
+    async def test_promote_rejects_unmanaged_or_replaced_original(self):
+        out = self.output_dir / 'x.mkv'; out.write_bytes(b'delivered')
+        with self.assertRaises(RuntimeError):
+            await main.promote_hardcoded_master(7, self.output_dir / 'external.mkv', out, 'x.mkv', self.info, {})
+        self.assertTrue(self.src.exists())
+        self.assertTrue(out.exists())
+
+    async def test_retry_from_master_does_not_reapply_subtitles(self):
+        await self.run_batch('second_failure')
+        master = Path(main.LIBRARY[7]['path'])
+        self.events.clear(); self.job['cancelled'] = False
+        sess = {'burned_source': True, 'multi_original_name': 'Movie.1080p.mkv', 'speed': 'fast'}
+        async def downscale(src, output, quality, plan, clip_secs, status, job):
+            self.assertEqual(src, master)
+            self.events.append(('downscale', quality)); output.write_bytes(b'lower')
+            return True, 'ok'
+        async def upload(client, chat, path, name, *args, **kwargs):
+            self.events.append(('upload', name)); return True
+        with patch.object(main, 'hardcode_video_ffmpeg', new=AsyncMock()) as hardcode, \
+             patch.object(main, 'convert_srt_to_ass') as convert, \
+             patch.object(main, 'downscale_hardcoded_video', side_effect=downscale), \
+             patch.object(main, 'upload_result', side_effect=upload):
+            await main.multi_quality_job(self.client, 7, 7, sess, 999, None, self.job, [720, 480])
+        hardcode.assert_not_awaited(); convert.assert_not_called()
+        self.assertEqual(self.events, [('downscale', 720), ('upload', 'Movie.720p.mkv'),
+                                       ('downscale', 480), ('upload', 'Movie.480p.mkv')])
+        self.assertTrue(master.exists())
+        self.assertEqual(self.job['outcome'], 'completed')
+
+    async def test_downscale_command_copies_tracks_and_never_uses_ass(self):
+        output = self.output_dir / 'lower.mkv'
+        async def run(cmd, job, status, title, secs, stall_timeout=None):
+            self.assertEqual(stall_timeout, main.STALL_TIMEOUT)
+            self.assertEqual(cmd[cmd.index('-vf') + 1], 'scale=-2:720:flags=lanczos')
+            self.assertNotIn('ass=', ' '.join(cmd))
+            self.assertEqual(cmd[cmd.index('-c:a') + 1], 'copy')
+            self.assertEqual(cmd[cmd.index('-c:s') + 1], 'copy')
+            self.assertIn('0:a?', cmd); self.assertIn('0:s?', cmd)
+            output.write_bytes(b'video')
+            return True, 'ok'
+        with patch.object(main.ve, 'run_ffmpeg_job', side_effect=run):
+            ok, reason = await main.downscale_hardcoded_video(self.src, output, 720,
+                          {'vargs': ['-c:v', 'libx264'], 'faststart': False}, 10, Message(), self.job)
+        self.assertTrue(ok, reason)
 
 
 class SelectionFlowTests(unittest.IsolatedAsyncioTestCase):
@@ -337,6 +448,35 @@ class SelectionFlowTests(unittest.IsolatedAsyncioTestCase):
 
 
 class DashboardQualityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_retry_from_master_without_subtitle_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            master = Path(tmp) / 'master.mkv'; master.write_bytes(b'master')
+            uid = 776655
+            lib = {'path': str(master), 'name': 'Movie.1080p.mkv', 'hardcoded_master': True,
+                   'info': {'height': 1080, 'duration': 10, 'audio': [], 'subs': []}}
+            spec = {'kind': 'hardcode', 'source_path': str(master), 'subtitle_path': '/gone',
+                    'burned_source': True, 'qualities': [720, 480], 'start': 50, 'end': 60,
+                    'multi_original_name': 'Movie.1080p.mkv'}
+            class FakeDB:
+                def __enter__(self): return self
+                def __exit__(self, *args): pass
+                def execute(self, *args): return self
+                def fetchone(self): return {'retry_spec': json.dumps(spec)}
+            async def start(client, chat, user, state):
+                main.JOBS[user] = {'dashboard_id': 'test'}
+            with patch.object(main, 'dashboard_request_user', return_value=uid), \
+                 patch.object(main, 'dashboard_payload', new=AsyncMock(return_value={'job_id': 'a'})), \
+                 patch.object(main, 'dashboard_db_connect', return_value=FakeDB()), \
+                 patch.object(main, 'lib_get', return_value=lib), \
+                 patch.dict(main.USER_DATA, {}, clear=True), patch.dict(main.JOBS, {}, clear=True), \
+                 patch.object(main, 'start_after_tracks', side_effect=start):
+                response = await main.dashboard_retry_job(None)
+                self.assertEqual(response.status, 202)
+                retry = main.USER_DATA[uid]['tk']['spec']
+                self.assertTrue(retry['burned_source'])
+                self.assertEqual((retry['start'], retry['end']), (0, None))
+                self.assertEqual(retry['qualities'], [720, 480])
+
     async def test_api_rejects_upscaling_and_accepts_ordered_selection(self):
         from aiohttp import web
         with tempfile.TemporaryDirectory() as tmp:
@@ -402,6 +542,71 @@ class RealFfmpegTests(unittest.IsolatedAsyncioTestCase):
                 output.unlink()
 
 
+    @unittest.skipUnless(shutil.which('ffprobe'), 'FFprobe is required')
+    async def test_real_batch_hardcodes_once_downscales_master_and_preserves_tracks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); library = root / 'library'; library.mkdir()
+            outdir = root / 'outputs'; outdir.mkdir()
+            raw = library / '7_100.mkv'; hard_srt = root / 'hard.srt'
+            soft1 = root / 'soft1.srt'; soft2 = root / 'soft2.srt'
+            hard_srt.write_text('1\n00:00:01,200 --> 00:00:02,800\nVISIBLE TEXT\n')
+            soft1.write_text('1\n00:00:00,000 --> 00:00:04,000\nSoft one\n')
+            soft2.write_text('1\n00:00:00,000 --> 00:00:04,000\nSoft two\n')
+            ffmpeg = shutil.which('ffmpeg')
+            subprocess.run([ffmpeg, '-y', '-v', 'error', '-f', 'lavfi', '-i',
+                            'color=c=blue:s=1920x1080:r=2:d=4', '-f', 'lavfi', '-i',
+                            'sine=frequency=440:duration=4', '-f', 'lavfi', '-i',
+                            'sine=frequency=880:duration=4', '-i', str(soft1), '-i', str(soft2),
+                            '-map', '0:v', '-map', '1:a', '-map', '2:a', '-map', '3:s', '-map', '4:s',
+                            '-c:v', 'libx264', '-threads', '1', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+                            '-c:a', 'aac', '-c:s', 'srt', '-metadata:s:a:1', 'language=sin', str(raw)], check=True)
+            info = await main.ve.probe_video(raw)
+            lib = {'path': str(raw), 'name': 'Movie.1080p.mkv', 'size': raw.stat().st_size,
+                   'info': info, 'expires': time.time() + 3600, 'added': time.time(), 'raw': {}}
+            plan = {'policy': SimpleNamespace(label='Fast'), 'v_br': 1000000, 'audio_idx': [1], 'sub_idx': [1],
+                    'vargs': ['-c:v', 'libx264', '-preset', 'ultrafast', '-threads', '1', '-pix_fmt', 'yuv420p'],
+                    'aargs': ['-c:a', 'copy'], 'sub_codec': 'copy', 'faststart': False,
+                    'audio_labels': ['audio'], 'audio_copied': 1, 'a_total': 64000, 'vlabel': 'H.264', 'speed': 'fast'}
+            job = {'cancelled': False, 'outcome': 'failed', 'retry_spec': {'kind': 'hardcode', 'source_path': str(raw)}}
+            client = SimpleNamespace(send_message=AsyncMock(return_value=Message()))
+            uploads = []
+            async def upload(client, chat, path, name, *args, **kwargs):
+                parsed = await main.ve.probe_video(path)
+                frame = subprocess.run([ffmpeg, '-v', 'error', '-ss', '0.5', '-i', str(path), '-vf', 'scale=320:180',
+                                        '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'],
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True).stdout
+                bright = sum(1 for i in range(0, len(frame), 3) if frame[i] > 170 and frame[i+1] > 170 and frame[i+2] > 170)
+                uploads.append((name, parsed, bright, raw.exists()))
+                return True
+            sess = {'srt_path': hard_srt, 'speed': 'fast', 'delay_ms': 0, 'keep_audio': {1}, 'keep_subs': {1},
+                    'style_snapshot': {'size': 70}, 'watermark_snapshot': None}
+            with patch.object(main, 'OUTPUT_DIR', outdir), patch.object(main, 'LIBRARY_DIR', library), \
+                 patch.dict(main.LIBRARY, {7: lib}, clear=True), patch.dict(main.JOBS, {}, clear=True), \
+                 patch.object(main, 'access_check', return_value=(True, '')), patch.object(main, 'access_commit'), \
+                 patch.object(main, 'build_multi_quality_plan', return_value=plan), \
+                 patch.object(main.qe, 'estimate_output_bytes', return_value=1024), \
+                 patch.object(main, 'ENCODE_SEM', asyncio.Semaphore(1)), \
+                 patch.object(main, 'send_event_sticker', new=AsyncMock()), \
+                 patch.object(main, 'cleanup_event_sticker', new=AsyncMock()), \
+                 patch.object(main, 'finish_job', new=AsyncMock()), patch.object(main, 'safe_edit', new=AsyncMock()), \
+                 patch.object(main, 'dashboard_history_set_retry', side_effect=lambda job, spec: job.update(retry_spec=dict(spec))), \
+                 patch.object(main, 'upload_result', side_effect=upload), \
+                 patch.object(main.ve, 'verify_output', side_effect=AssertionError('verification should not run')), \
+                 patch.object(main, 'hardcode_video_ffmpeg', wraps=main.hardcode_video_ffmpeg) as hardcode, \
+                 patch.object(main, 'downscale_hardcoded_video', wraps=main.downscale_hardcoded_video) as downscale:
+                await asyncio.wait_for(main.multi_quality_job(client, 7, 7, sess, 1, 3, job, [1080, 720, 480]), 90)
+                self.assertEqual(job['outcome'], 'completed', job.get('error'))
+                self.assertEqual(hardcode.await_count, 1)
+                self.assertEqual(downscale.await_count, 2)
+                self.assertEqual([x[1]['height'] for x in uploads], [1080, 720, 480])
+                self.assertEqual([x[3] for x in uploads], [True, False, False])
+                self.assertTrue(all(len(x[1]['audio']) == 1 and len(x[1]['subs']) == 1 for x in uploads))
+                self.assertTrue(all(x[2] > 3 for x in uploads), f'Subtitles not visible in frames: {uploads}')
+                self.assertTrue(all(abs(x[1]['duration'] - 2) < 0.5 for x in uploads))
+                self.assertFalse(raw.exists())
+                self.assertTrue(Path(main.LIBRARY[7]['path']).exists())
+                self.assertTrue(main.LIBRARY[7]['hardcoded_master'])
+
     async def test_original_avi_ts_and_webm_containers(self):
         ffmpeg = shutil.which('ffmpeg')
         encoders = subprocess.run([ffmpeg, '-hide_banner', '-encoders'], capture_output=True, text=True).stdout
@@ -432,7 +637,14 @@ class RealFfmpegTests(unittest.IsolatedAsyncioTestCase):
                 probe = subprocess.run([ffmpeg, '-hide_banner', '-i', str(output)], capture_output=True, text=True)
                 self.assertIn(muxer, probe.stderr)
                 self.assertRegex(probe.stderr, r'\b854x480\b')
+                lower = root / ('lower' + ext)
+                ok, reason = await main.downscale_hardcoded_video(output, lower, 360, plan, 1, Message(), job)
+                self.assertTrue(ok, f'{ext} downscale: {reason}')
+                lower_probe = subprocess.run([ffmpeg, '-hide_banner', '-i', str(lower)], capture_output=True, text=True)
+                self.assertIn(muxer, lower_probe.stderr)
+                self.assertRegex(lower_probe.stderr, r'\b640x360\b')
                 output.unlink()
+                lower.unlink()
 
 
     async def test_webm_converts_incompatible_audio(self):

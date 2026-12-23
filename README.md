@@ -108,7 +108,9 @@
 After choosing **Hardcode**, the time range, preset, watermark and tracks, select one or more available output resolutions. The Mini App offers the same choice on the Process screen. The existing **Original resolution** workflow is still available.
 
 - A source at least 1080 pixels high offers 1080p, 720p and 480p; a 720p source offers 720p and 480p; a 480p source offers 480p. Smaller sources can use the original-resolution workflow; the bot does not upscale them.
-- Each selected version uses the same subtitle, appearance, watermark, intro, track selection and encoding mode. Videos are rendered and delivered **one at a time, highest first**, and each completed file is deleted locally before the next version begins. Multi-quality verification uses a short, bounded metadata and decode check; subtitle detection, quality metrics and lossless frame comparison are not performed for these quick checks and are reported as not verified. If the check or thumbnail generation times out, delivery continues with a warning where possible.
+- Versions are delivered **one at a time, highest first**. The highest selected version is hardcoded once and uploaded directly, without a post-encode verification step. It is then retained in the video library for up to 12 hours, and the server's original raw video is deleted only after that upload succeeds and the retained file is safely registered. If retention fails or the upload is cancelled, the original is kept. If the original cannot be deleted, the bot warns you.
+- Lower resolutions are downscaled and re-encoded directly from that retained hardcoded version, without burning the subtitles or watermark again. The retained version already contains the selected intro and tracks; lower temporary files are removed after delivery. Because the lower versions are encoded from an already-encoded video, some extra generation loss is possible.
+- **If a time range was selected, the original full video is still deleted after the first upload; the retained master contains only that range.** Back up the original elsewhere if you need it. The 12-hour retention depends on the server's storage surviving and may last longer while an active job is using it.
 - The source filename is preserved except for its resolution token (for example, `Film.1080p.mkv` becomes `Film.720p.mkv`). If there is no resolution token, one is added before the extension.
 - Each successfully delivered version consumes its own free hardcode or credit. If a version fails, is cancelled, or the user runs out of credits, later versions are not started; earlier deliveries remain in Telegram. The Jobs screen can retry the remaining versions while the inputs are still available.
 - MP4, MKV, MOV, M4V, AVI, TS and WebM containers are retained. AVI/TS use H.264, and WebM requires FFmpeg's `libvpx-vp9` encoder; incompatible audio tracks may be converted to a format supported by the original container. Non-MP4/M4V versions are sent as Telegram documents.
@@ -328,7 +330,11 @@ A <b>special</b> message<br spacing="45"/>Next line
 Every command, text, video and file you send gets a random emoji reaction so you know the bot got it. Turn it off with `REACT_ON_MESSAGES = "0"` in `config.py`.
 
 ### 💾 Restart safe
-Stickers are saved in `sticker_store.json`, backed up in a pinned message, and a copy ships with the code as `default_stickers.json`. To refresh that copy, press **📦 Backup** and replace the file.
+Stickers are saved in `sticker_store.json`; a backup is sent to the configured admin chat and pinned when Telegram permits it. If pinning fails, keep the sent file or pin it manually; the previous backup is not deleted. A copy also ships as `default_stickers.json`, which is only a fallback. To refresh that copy, press **📦 Backup** and replace the file.
+
+On a fresh deployment Pyrogram may not yet know the backup chat. The configured admin should open a private chat with the bot and send `/start`, which retries a deferred restore. Alternatively send the saved `stickers_backup.json` file to the bot as an authorized sticker admin. A restore fills missing credit records without overwriting records already created since startup; resolve conflicts using the admin controls or a deliberate manual import. The backup contains user and credit data: keep it private. Bot approvals and personal settings are not part of this backup; use a persistent volume and `/exportsettings` as described above.
+
+An app restart interrupts in-memory video jobs; a restored library entry does not resume an encode or upload. Check Railway deployment/restart events, exit status, and memory/CPU metrics to distinguish a redeploy, resource exhaustion, or other failure. After a restart, resubmit the job if the output was not delivered. Multi-quality logs record encoder exit and upload milestones to help locate a future interruption.
 
 ---
 
@@ -452,7 +458,7 @@ python main.py
 <summary>❓ <b>Frequently asked questions</b></summary>
 
 **Does the bot change my video quality?**
-The quality mode you pick decides the encode settings. The bot then verifies the output and shows the result.
+The quality mode you pick decides the encode settings. Single-output jobs may verify the result when enabled; multi-quality batches upload without post-encode verification.
 
 **Can a normal user process unlimited videos?**
 No. A new user gets the free trial. After that the admin must approve the user and give credits.

@@ -1228,7 +1228,8 @@ def _unlink(p: Any) -> None:
     except Exception:
         pass
 
-async def run_ffmpeg_job(cmd: list, job: Dict[str, Any], status_msg: Message, title: str, total_secs: float) -> Tuple[bool, str]:
+async def run_ffmpeg_job(cmd: list, job: Dict[str, Any], status_msg: Message, title: str, total_secs: float,
+                         stall_timeout: Optional[float] = None) -> Tuple[bool, str]:
     """Runs ffmpeg (with -progress pipe:1) under the cancel button."""
     logger.info("Running FFmpeg Command: " + " ".join(cmd))
     process = await asyncio.create_subprocess_exec(
@@ -1245,6 +1246,20 @@ async def run_ffmpeg_job(cmd: list, job: Dict[str, Any], status_msg: Message, ti
             tail["text"] = (tail["text"] + chunk.decode("utf-8", errors="ignore"))[-4000:]
 
     drain_task = asyncio.create_task(drain())
+    state = {"last_progress": time.monotonic(), "stalled": False}
+
+    async def watchdog():
+        while process.returncode is None:
+            await asyncio.sleep(min(30, max(0.05, stall_timeout / 2)))
+            if time.monotonic() - state["last_progress"] > stall_timeout:
+                state["stalled"] = True
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+                return
+
+    watchdog_task = asyncio.create_task(watchdog()) if stall_timeout and stall_timeout > 0 else None
     start = time.time()
     status_msg._last_update_time = 0
     try:
@@ -1259,10 +1274,14 @@ async def run_ffmpeg_job(cmd: list, job: Dict[str, Any], status_msg: Message, ti
                     cur = int(s.split("=")[1]) / 1_000_000
                 except ValueError:
                     continue
+                state["last_progress"] = time.monotonic()
                 await UI.simple(status_msg, title, cur, total_secs, start)
         await process.wait()
         await drain_task
     finally:
+        if watchdog_task:
+            watchdog_task.cancel()
+            await asyncio.gather(watchdog_task, return_exceptions=True)
         if process.returncode is None:
             try:
                 process.kill()
@@ -1273,6 +1292,8 @@ async def run_ffmpeg_job(cmd: list, job: Dict[str, Any], status_msg: Message, ti
 
     if job.get("cancelled"):
         return False, "cancelled"
+    if state["stalled"]:
+        return False, "stalled"
     if process.returncode != 0:
         logger.error("FFmpeg failed:\n" + tail["text"][-2500:])
         return False, "ffmpeg_error"

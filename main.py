@@ -46,7 +46,7 @@ from pyrogram.types import (
     MenuButtonWebApp,
     BotCommand,
 )
-from pyrogram.errors import RPCError, FloodWait
+from pyrogram.errors import RPCError, FloodWait, PeerIdInvalid
 from pyrogram.enums import ParseMode
 
 # ------------------------------------------------------------------------------
@@ -89,6 +89,9 @@ _orig_edit_message_text = Client.edit_message_text
 _orig_callback_answer = CallbackQuery.answer
 
 async def _styled_send_message(self, *args, **kwargs):
+    # Plain-text messages include copyable markup and reports; keep them verbatim.
+    if kwargs.get("parse_mode") == ParseMode.DISABLED:
+        return await _orig_send_message(self, *args, **kwargs)
     args, kwargs = _style_text_arg(args, kwargs, 1)
     return await _orig_send_message(self, *args, **kwargs)
 
@@ -721,6 +724,11 @@ STICKER_ADMIN_IDS = _env_int_set("STICKER_ADMIN_IDS")
 STICKER_BACKUP_CHAT_IDS = _env_int_set("STICKER_BACKUP_CHAT_ID")
 STICKER_STORE: Dict[str, Any] = {"events": {}, "settings": {}, "owner": 0, "backup_msg": 0, "backup_chat": 0}
 STICKER_WIZ: Dict[int, Dict[str, Any]] = {}
+# Bundled stickers are only a fallback; they must not prevent restoring a backup.
+STICKER_STORE_BUNDLED = False
+STICKER_RESTORE_DEFERRED: set = set()
+STICKER_RESTORE_LOCK = asyncio.Lock()
+ACCESS_RESTORE_PENDING = False
 ACCESS_DB: Dict[str, Any] = {"users": {}}      # users / credits / limits (see ACCESS CONTROL below)
 
 
@@ -733,6 +741,30 @@ def _sticker_store_dirs() -> list:
         dirs.append(Path("/data"))
     dirs.append(BASE_DIR)
     return dirs
+
+
+def _access_restore_marker() -> Path:
+    return _sticker_store_dirs()[0] / ".access_restore_pending"
+
+
+def _persist_access_restore_pending(pending: bool) -> None:
+    """Remember an unresolved recovery even if users register before a restart."""
+    try:
+        marker = _access_restore_marker()
+        if pending:
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            atomic_json_write(marker, {"pending": True})
+        else:
+            marker.unlink(missing_ok=True)
+    except OSError as exc:
+        logger.warning("Could not update access restore marker: %s", exc)
+
+
+def _initial_access_restore_pending() -> bool:
+    try:
+        return _access_restore_marker().exists() or not bool(ACCESS_DB.get("users"))
+    except OSError:
+        return not bool(ACCESS_DB.get("users"))
 
 
 def _norm_emoji(value: Any) -> str:
@@ -759,11 +791,23 @@ def _migrate_store(data: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def load_sticker_store() -> None:
+    global STICKER_STORE_BUNDLED
+    STICKER_STORE_BUNDLED = False
     for folder in _sticker_store_dirs():
         path = folder / "sticker_store.json"
         try:
             with open(path, "r", encoding="utf-8") as f:
-                STICKER_STORE.update(_migrate_store(json.load(f)))
+                saved = _migrate_store(json.load(f))
+            STICKER_STORE.update(saved)
+            # Older versions wrote an untouched bundled seed to sticker_store.json.
+            # It is still a fallback, not evidence that a user's backup was restored.
+            if not any(saved.get(key) for key in ("owner", "backup_msg", "backup_chat")):
+                try:
+                    with open(BASE_DIR / "default_stickers.json", "r", encoding="utf-8") as seed_file:
+                        seed = _migrate_store(json.load(seed_file))
+                    STICKER_STORE_BUNDLED = all(saved.get(k) == seed.get(k) for k in ("events", "settings"))
+                except (OSError, ValueError, TypeError):
+                    pass
             logger.info("Loaded saved stickers from %s", path)
             return
         except FileNotFoundError:
@@ -775,8 +819,8 @@ def load_sticker_store() -> None:
     try:
         with open(seed, "r", encoding="utf-8") as f:
             STICKER_STORE.update(_migrate_store(json.load(f)))
+        STICKER_STORE_BUNDLED = True
         logger.info("Loaded bundled stickers from %s", seed)
-        save_sticker_store()
     except FileNotFoundError:
         pass
     except Exception as e:
@@ -784,8 +828,11 @@ def load_sticker_store() -> None:
 
 
 def save_sticker_store() -> None:
+    global STICKER_STORE_BUNDLED
+    STICKER_STORE_BUNDLED = False
     for folder in _sticker_store_dirs():
         try:
+            folder.mkdir(parents=True, exist_ok=True)
             tmp = folder / "sticker_store.tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(STICKER_STORE, f, ensure_ascii=False)
@@ -824,8 +871,8 @@ def _sticker_backup_targets(extra: Optional[int] = None) -> list:
     return [int(c) for c in dict.fromkeys(c for c in ordered if c)]
 
 
-async def backup_sticker_store(client: Client, chat_id: int) -> bool:
-    """Send + pin a JSON copy of all stickers/settings. Send that file back to the bot to restore."""
+async def backup_sticker_store(client: Client, chat_id: int) -> str:
+    """Return pinned, sent (not pinned), or failed; never discard the last good backup."""
     try:
         old_chat, old_msg = int(STICKER_STORE.get("backup_chat") or 0), int(STICKER_STORE.get("backup_msg") or 0)
         bundle = dict(STICKER_STORE)
@@ -834,50 +881,82 @@ async def backup_sticker_store(client: Client, chat_id: int) -> bool:
         payload.name = STICKER_BACKUP_NAME
         sent = await client.send_document(chat_id, payload, caption=sc("Sticker backup - send this file to the bot to restore"),
                                           disable_notification=True)
-        STICKER_STORE["backup_chat"], STICKER_STORE["backup_msg"] = int(chat_id), int(sent.id)
-        save_sticker_store()
-        try:
-            await sent.pin(disable_notification=True)
-        except Exception as e:
-            logger.warning("Could not pin sticker backup: %s", e)
-        if old_msg and old_chat:
-            try:
-                await client.delete_messages(old_chat, old_msg)
-            except Exception:
-                pass
-        return True
     except Exception as e:
         logger.warning("Sticker backup failed: %s", e)
-        return False
-
-
-async def restore_sticker_store(client: Client) -> None:
-    """Fresh disk (e.g. Space restart)? restore stickers and the user/credit data from the pinned backup."""
-    need_st, need_ac = not store_has_stickers(), not ACCESS_DB.get("users")
-    if not (need_st or need_ac):
-        return
-    for chat_id in _sticker_backup_targets():
+        return "failed"
+    try:
+        # Telegram does not allow bots to pin for only one side of a private chat.
+        await sent.pin(disable_notification=True, both_sides=True)
+    except Exception as e:
+        logger.warning("Sticker backup was sent but could not be pinned; keep it or pin it manually: %s", e)
+        return "sent"
+    STICKER_STORE["backup_chat"], STICKER_STORE["backup_msg"] = int(chat_id), int(sent.id)
+    save_sticker_store()
+    if old_msg and old_chat and (old_chat, old_msg) != (int(chat_id), int(sent.id)):
         try:
-            chat = await client.get_chat(chat_id)
-            pinned = getattr(chat, "pinned_message", None)
-            doc = getattr(pinned, "document", None)
-            if not doc or doc.file_name != STICKER_BACKUP_NAME:
-                continue
-            data = await client.download_media(pinned, in_memory=True)
-            obj = json.loads(bytes(data.getbuffer()).decode("utf-8"))
-            if need_st:
-                STICKER_STORE.update(_migrate_store(obj))
-                if store_has_stickers():
-                    save_sticker_store()
-                    logger.info("Restored stickers from the pinned backup in chat %s", chat_id)
-            if need_ac and isinstance(obj.get("access"), dict) and obj["access"].get("users"):
-                ACCESS_DB.update(obj["access"])
-                _save_access()
-                logger.info("Restored %d users from the pinned backup", len(ACCESS_DB["users"]))
-            if (store_has_stickers() or not need_st) and (ACCESS_DB.get("users") or not need_ac):
-                return
-        except Exception as e:
-            logger.warning("Restore from chat %s failed: %s", chat_id, e)
+            await client.delete_messages(old_chat, old_msg)
+        except Exception:
+            pass
+    return "pinned"
+
+
+async def restore_sticker_store(client: Client, targets: Optional[list] = None) -> None:
+    """Restore missing data only. Unknown peers are retried when that admin contacts the bot."""
+    global ACCESS_RESTORE_PENDING
+    async with STICKER_RESTORE_LOCK:
+        need_st = STICKER_STORE_BUNDLED or not store_has_stickers()
+        need_ac = ACCESS_RESTORE_PENDING
+        if not (need_st or need_ac):
+            STICKER_RESTORE_DEFERRED.clear()
+            return
+        for chat_id in targets if targets is not None else _sticker_backup_targets():
+            try:
+                chat = await client.get_chat(chat_id)
+                STICKER_RESTORE_DEFERRED.discard(chat_id)
+                pinned = getattr(chat, "pinned_message", None)
+                doc = getattr(pinned, "document", None)
+                if not doc or doc.file_name != STICKER_BACKUP_NAME:
+                    continue
+                data = await client.download_media(pinned, in_memory=True)
+                obj = json.loads(bytes(data.getbuffer()).decode("utf-8"))
+                if need_st:
+                    restored = _migrate_store(obj)
+                    if any(restored["events"].values()):
+                        STICKER_STORE.update(restored)
+                        STICKER_STORE["backup_chat"] = int(chat_id)
+                        STICKER_STORE["backup_msg"] = int(getattr(pinned, "id", 0) or 0)
+                        save_sticker_store()
+                        need_st = False
+                        logger.info("Restored stickers from the pinned backup in chat %s", chat_id)
+                if need_ac and isinstance(obj.get("access"), dict) and isinstance(obj["access"].get("users"), dict):
+                    # Preserve records created after startup; never roll back live credits.
+                    users = ACCESS_DB.setdefault("users", {})
+                    restored_users = obj["access"]["users"]
+                    conflicts = set(users) & set(restored_users)
+                    for uid, record in restored_users.items():
+                        if uid not in users:
+                            users[uid] = record
+                    if restored_users:
+                        if _save_access():
+                            ACCESS_RESTORE_PENDING = False
+                            _persist_access_restore_pending(False)
+                            need_ac = False
+                            logger.info("Restored missing users from the pinned backup; %d existing records kept", len(conflicts))
+                        else:
+                            STICKER_RESTORE_DEFERRED.add(chat_id)
+                            _persist_access_restore_pending(True)
+                            logger.warning("Restored users in memory, but could not persist them; retry after fixing storage")
+                if not need_st and not need_ac:
+                    STICKER_RESTORE_DEFERRED.clear()
+                    return
+            except PeerIdInvalid:
+                STICKER_RESTORE_DEFERRED.add(chat_id)
+                if ACCESS_RESTORE_PENDING:
+                    _persist_access_restore_pending(True)
+                logger.warning("Cannot restore backup from chat %s yet: admin must open the bot and send /start, "
+                               "or manually send the backup file", chat_id)
+            except Exception as e:
+                logger.warning("Restore from chat %s failed: %s", chat_id, e)
 
 
 # ---------------- panels ----------------
@@ -967,8 +1046,11 @@ async def wiz_show(client: Client, uid: int, note: str = "") -> None:
         STICKER_STORE["owner"] = uid
         save_sticker_store()
         backed = await backup_sticker_store(client, chat_id)
-        await _edit_or_send(client, chat_id, wiz, (note + "\n\n" if note else "") + "✅ **Done.** Stickers are active and saved for every restart."
-                            + ("\n📌 Backup pinned in this chat." if backed else "") + "\n\n" + sticker_panel_text(),
+        backup_note = {"pinned": "\n📌 Backup pinned in this chat.",
+                       "sent": "\n⚠️ Backup sent, but could not be pinned. Save or pin it manually.",
+                       "failed": "\n⚠️ Backup failed. Try the Backup button again."}[backed]
+        await _edit_or_send(client, chat_id, wiz, (note + "\n\n" if note else "") + "✅ **Done.** Stickers are active. Persistent storage is needed across redeploys."
+                            + backup_note + "\n\n" + sticker_panel_text(),
                             sticker_panel_keyboard())
         return
     event = wiz["queue"][wiz["i"]]
@@ -1053,8 +1135,10 @@ async def sticker_callback(client: Client, callback: CallbackQuery, data: str, u
         save_sticker_store()
         await show(sticker_panel_text(), sticker_panel_keyboard())
     elif action == "bk":
-        ok = await backup_sticker_store(client, msg.chat.id)
-        await callback.answer("Backup sent and pinned." if ok else "Backup failed.", show_alert=not ok)
+        result = await backup_sticker_store(client, msg.chat.id)
+        note = {"pinned": "Backup sent and pinned.", "sent": "Backup sent, but pin failed. Save or pin it manually.",
+                "failed": "Backup failed."}[result]
+        await callback.answer(note, show_alert=result != "pinned")
         return
     await callback.answer()
 
@@ -1763,7 +1847,7 @@ def build_caption(orig_name: str, height: int, vlabel: str, clip_secs: float, au
 
 async def update_encode_progress(
     message: Message, current_secs: float, total_secs: float,
-    start_time: float, quality_line: str
+    start_time: float, quality_line: str, heading: str = "Encoding with subtitles..."
 ) -> None:
     now = time.time()
     if getattr(message, "_last_update_time", 0) and (now - message._last_update_time) < 4:
@@ -1786,7 +1870,7 @@ async def update_encode_progress(
     bar = "█" * filled + "░" * (10 - filled)
 
     text = (
-        "🎬 **Encoding with subtitles...**\n\n"
+        f"🎬 **{heading}**\n\n"
         f"[{bar}] `{pct:.1f}%`\n\n"
         f"{done_line}\n"
         f"🚀 **Speed:** {speed:.2f}x\n"
@@ -1804,7 +1888,8 @@ class _VideoEngineUI:
         await update_encode_progress(message, current_secs, total_secs, start_time, quality_line)
 
     async def simple(self, message, title, current, total, start):
-        await update_encode_progress(message, current, total, start, title)
+        heading = "Downscaling video..." if title.startswith("Downscaling") else "Encoding with subtitles..."
+        await update_encode_progress(message, current, total, start, title, heading=heading)
 
 ve.UI = _VideoEngineUI()
 
@@ -2641,7 +2726,7 @@ def clear_session_files(user_id: int) -> None:
 def library_meta_path(user_id: int) -> Path:
     return LIBRARY_DIR / f".{int(user_id)}.library.json"
 
-def persist_library_entry(user_id: int, entry: Dict[str, Any]) -> None:
+def persist_library_entry(user_id: int, entry: Dict[str, Any], strict: bool = False) -> bool:
     try:
         file_path = Path(entry["path"]).resolve()
         if file_path.parent != LIBRARY_DIR.resolve() or not file_path.is_file():
@@ -2653,11 +2738,16 @@ def persist_library_entry(user_id: int, entry: Dict[str, Any]) -> None:
                    "info": entry.get("info") or {}, "raw": entry.get("raw") or {},
                    "added": float(entry.get("added") or time.time()),
                    "expires": float(entry.get("expires") or time.time() + KEEP_MINUTES * 60),
-                   "telegram_original": bool(entry.get("telegram_original"))}
+                   "telegram_original": bool(entry.get("telegram_original")),
+                   "hardcoded_master": bool(entry.get("hardcoded_master"))}
         tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         tmp.replace(meta)
+        return True
     except Exception as exc:
         logger.warning("Could not persist video library metadata for user %s: %s", user_id, exc)
+        if strict:
+            raise
+        return False
 
 async def restore_library() -> int:
     """Restore saved videos on restart; legacy files are probed once and indexed."""
@@ -2677,7 +2767,7 @@ async def restore_library() -> int:
                 continue
             expires = float(payload.get("expires") or 0)
             added = float(payload.get("added") or file_path.stat().st_mtime)
-            if payload.get("telegram_original"):
+            if payload.get("telegram_original") or payload.get("hardcoded_master"):
                 expires = min(expires, added + 12 * 3600)
             if expires <= now:
                 _unlink(file_path); _unlink(meta)
@@ -2686,7 +2776,8 @@ async def restore_library() -> int:
                             "size": int(payload.get("size") or file_path.stat().st_size),
                             "info": payload.get("info") or {}, "raw": payload.get("raw") or {},
                             "added": added, "expires": expires,
-                            "telegram_original": bool(payload.get("telegram_original"))}
+                            "telegram_original": bool(payload.get("telegram_original")),
+                            "hardcoded_master": bool(payload.get("hardcoded_master"))}
             restored += 1
         except Exception as exc:
             logger.warning("Could not restore library record %s: %s", meta.name, exc)
@@ -2739,7 +2830,7 @@ def lib_remove(user_id: int, remove_srt: bool = True) -> None:
 
 def lib_touch(user_id: int, extra_minutes: int = 0) -> None:
     e = LIBRARY.get(user_id)
-    if e and not e.get("telegram_original"):
+    if e and not e.get("telegram_original") and not e.get("hardcoded_master"):
         e["expires"] = max(e["expires"], time.time() + (KEEP_MINUTES + extra_minutes) * 60)
 
 def cleanup_expired_telegram_orphans(now: float) -> None:
@@ -4336,8 +4427,10 @@ def quality_selection_view(lib: Dict[str, Any], selection: Dict[str, Any]) -> Tu
                      InlineKeyboardButton("▶ Render selected", callback_data=f"quality:{token}:go")])
     rows.append([InlineKeyboardButton("Original resolution (existing workflow)", callback_data=f"quality:{token}:original")])
     rows.append([InlineKeyboardButton("✖ Cancel", callback_data=f"quality:{token}:cancel")])
-    text = ("📐 **Output resolution**\n\nSelect one or more sizes. Outputs are rendered and sent "
-            "one at a time, highest first. The same subtitle, style and preset are used for each.\n"
+    text = ("📐 **Output resolution**\n\nSelect one or more sizes. The highest is hardcoded and sent first; "
+            "lower sizes are downscaled from that version.\n\n"
+            "⚠️ After the first successful upload, the server's original video is deleted and the hardcoded "
+            "version is kept for up to 12 hours. If you selected a clip, only that clip is retained.\n\n"
             "Each delivered version uses one free use or credit. Original resolution keeps the existing workflow.")
     if not levels:
         text += "\n\nNo listed quality is available without upscaling this source."
@@ -4464,6 +4557,8 @@ async def start_after_tracks(client: Client, chat_id: int, user_id: int, sess: D
     if qualities is not None:
         retry_spec["qualities"] = qualities
         retry_spec["multi_output_name"] = spec.get("multi_output_name")
+        retry_spec["burned_source"] = bool(spec.get("burned_source"))
+        retry_spec["multi_original_name"] = spec.get("multi_original_name")
         current_lib = lib_get(user_id) or {}
         retry_spec["source_path"] = str(current_lib.get("path") or "")
         retry_spec["subtitle_path"] = str(sess.get("srt_path") or "")
@@ -4506,6 +4601,8 @@ async def start_after_tracks(client: Client, chat_id: int, user_id: int, sess: D
         batch_session["keep_subs"] = set(sess.get("keep_subs") or ())
         settings_snapshot = retry_spec["multi_settings"]
         batch_session["multi_output_name"] = spec.get("multi_output_name")
+        batch_session["burned_source"] = bool(spec.get("burned_source"))
+        batch_session["multi_original_name"] = spec.get("multi_original_name")
         batch_session["style_snapshot"] = dict(settings_snapshot["style"])
         batch_session["watermark_snapshot"] = settings_snapshot["watermark"]
         batch_session["watermark_style_snapshot"] = settings_snapshot.get("watermark_style")
@@ -5172,6 +5269,9 @@ async def telegram_permission_gate(client: Client, message: Message):
     user = message.from_user
     if not user:
         return
+    # The incoming private message teaches Pyrogram the previously unknown peer.
+    if getattr(getattr(message, "chat", None), "id", None) == user.id and user.id in STICKER_RESTORE_DEFERRED:
+        await restore_sticker_store(client, targets=[user.id])
     access_register(user)
     if telegram_permission_allowed(user.id):
         return
@@ -5232,6 +5332,7 @@ async def sticker_collect_handler(client: Client, message: Message):
 @bot.on_message(filters.document & filters.private, group=-1)
 async def sticker_backup_import_handler(client: Client, message: Message):
     """Send stickers_backup.json / sticker_store.json to the bot to restore every sticker and setting."""
+    global ACCESS_RESTORE_PENDING
     name = (message.document.file_name or "").lower()
     if message.from_user.id in SETTINGS_IMPORT_PENDING:
         return
@@ -5243,7 +5344,10 @@ async def sticker_backup_import_handler(client: Client, message: Message):
         restored = _migrate_store(raw_obj)
         if isinstance(raw_obj.get("access"), dict) and raw_obj["access"].get("users"):
             ACCESS_DB.update(raw_obj["access"])
-            _save_access()
+            if not _save_access():
+                raise OSError("Access data was restored in memory but could not be saved. Check storage.")
+            ACCESS_RESTORE_PENDING = False
+            _persist_access_restore_pending(False)
         elif not any(restored["events"].values()):
             raise ValueError("no stickers in this file")
         STICKER_STORE.update(restored)
@@ -5906,6 +6010,9 @@ async def _delayed_access_backup() -> None:
     await asyncio.sleep(60)
     _access_backup_task["t"] = None
     admins = sorted(admin_ids())
+    if ACCESS_RESTORE_PENDING and STICKER_RESTORE_DEFERRED:
+        logger.warning("Skipping automatic backup until the admin contacts the bot to retry restoration")
+        return
     if admins:
         await backup_sticker_store(bot, admins[0])
 
@@ -6235,6 +6342,7 @@ async def credit_handler(client: Client, message: Message):
 
 
 load_access_db()
+ACCESS_RESTORE_PENDING = _initial_access_restore_pending()
 if ACCESS_ON and not admin_ids():
     logger.warning("Access control is OFF: set ADMIN_IDS (your Telegram user ID) to turn it on.")
 
@@ -6882,20 +6990,27 @@ async def callback_handler(client: Client, callback: CallbackQuery):
             UI_INPUT_PENDING.pop(user_id, None)
             key = data.rsplit(":", 1)[1]
             if key in ("custom", "duration"):
-                INTRO_EDIT_PENDING[user_id] = key
                 prompts = {
                     "custom": (
                         "Send your intro as plain text or HTML-like markup (up to 2000 characters, 8 lines).\n"
                         "Use size 12–160, color #RRGGBB, and line-spacing or br spacing 0–160. "
                         "Format individual portions with nested span, b, i, u, or s tags. "
-                        "Use `&lt;` and `&amp;` for literal < and &. Example:\n"
-                        '```\n<intro size="48" color="#FFFFFF" line-spacing="20">\n'
+                        "Use &lt; and &amp; for literal < and &. Example:\n\n"
+                        '<intro size="48" color="#FFFFFF" line-spacing="20">\n'
                         '<span size="72" color="#FFCC00">Title</span>\n'
-                        'A <b>special</b> message<br spacing="45"/>Next line\n</intro>\n```'
+                        'A <b>special</b> message<br spacing="45"/>Next line\n</intro>'
                     ),
                     "duration": "හැඳින්වීමේ කාලය තත්පරවලින් යවන්න (තත්පර 1 සිට 30 දක්වා):",
                 }
-                await callback.message.reply_text(prompts[key], reply_markup=input_cancel_keyboard())
+                try:
+                    # Examples are literal user input, not Telegram formatting entities.
+                    await callback.message.reply_text(prompts[key], reply_markup=input_cancel_keyboard(),
+                                                      parse_mode=ParseMode.DISABLED)
+                except Exception:
+                    logger.warning("Could not send intro input prompt", exc_info=True)
+                    await callback.answer("Could not open intro editor. Please try again.", show_alert=True)
+                    return
+                INTRO_EDIT_PENDING[user_id] = key
                 await callback.answer()
                 return
         await safe_edit(callback.message, intro_settings_text(user_id), reply_markup=intro_settings_keyboard(user_id))
@@ -7298,58 +7413,125 @@ def build_multi_quality_plan(info: Dict[str, Any], ext: str, speed: str, keep_au
     return plan
 
 
-MULTI_VERIFY_TIMEOUT_SECONDS = 45
-MULTI_VERIFY_CANCEL_GRACE_SECONDS = 5
 MULTI_METADATA_TIMEOUT_SECONDS = 25
-MULTI_THUMB_TIMEOUT_SECONDS = 25
-MULTI_NOTIFICATION_TIMEOUT_SECONDS = 8
 
 
-def _consume_background_task_result(task: asyncio.Task) -> None:
+async def promote_hardcoded_master(user_id: int, original: Path, rendered: Path, name: str,
+                                    info: Dict[str, Any], raw: Dict[str, Any],
+                                    job: Optional[Dict[str, Any]] = None) -> Tuple[Path, bool]:
+    """Commit the delivered master to the managed library before removing the raw input."""
+    root = LIBRARY_DIR.resolve()
+    original = original.resolve()
+
+    def check_source() -> None:
+        current = LIBRARY.get(user_id)
+        if (not current or Path(current.get("path", "")).resolve() != original
+                or original.parent != root or not original.is_file()):
+            raise RuntimeError("The original video is no longer the active managed library file")
+        if job and job.get("cancelled"):
+            raise RuntimeError("Retention cancelled; the original was not removed")
+
+    check_source()
+    if not rendered.is_file() or rendered.stat().st_size <= 0:
+        raise RuntimeError("The delivered hardcoded video is no longer available")
+    target = root / f"{user_id}_web_{uuid.uuid4().hex}{rendered.suffix.lower()}"
+    copied = False
     try:
-        task.result()
-    except asyncio.CancelledError:
-        pass
-    except Exception:
-        logger.warning("Late verification cleanup failed", exc_info=True)
-
-
-async def _multi_quality_notice(client: Client, chat_id: int, text: str) -> None:
-    # Reports are advisory. Telegram failures or a slow connection must not prevent
-    # a completed video from reaching the upload stage.
+        try:
+            os.replace(rendered, target)
+        except OSError as exc:
+            import errno
+            if exc.errno != errno.EXDEV:
+                raise
+            # Copying a multi-gigabyte file must not block Telegram's event loop.
+            # Keep the delivered output until the library copy is registered.
+            copied = True
+            copy_task = asyncio.create_task(asyncio.to_thread(shutil.copy2, rendered, target))
+            try:
+                await asyncio.shield(copy_task)
+            except asyncio.CancelledError:
+                # The worker cannot be stopped mid-copy; wait before cleaning it up.
+                await asyncio.gather(copy_task, return_exceptions=True)
+                raise
+        check_source()  # the user or cancellation may have changed state while copying
+        now = time.time()
+        entry = {"path": str(target), "name": name, "size": target.stat().st_size,
+                 "info": info, "raw": raw, "added": now, "expires": now + 12 * 3600,
+                 "telegram_original": False, "hardcoded_master": True}
+        persist_library_entry(user_id, entry, strict=True)
+    except BaseException:
+        # The source and its library metadata remain intact if registration fails.
+        if not copied and target.exists():
+            try:
+                os.replace(target, rendered)
+            except OSError:
+                logger.error("Could not restore unregistered hardcoded master %s", target, exc_info=True)
+        else:
+            _unlink(target)
+        raise
+    LIBRARY[user_id] = entry
+    if copied:
+        _unlink(rendered)
     try:
-        await asyncio.wait_for(client.send_message(chat_id, text, parse_mode=ParseMode.DISABLED),
-                               timeout=MULTI_NOTIFICATION_TIMEOUT_SECONDS)
-    except Exception:
-        logger.warning("Could not send multi-quality verification notice", exc_info=True)
+        original.unlink()
+        return target, True
+    except OSError:
+        logger.warning("Could not delete the original video after retaining the master", exc_info=True)
+        return target, False
+
+
+async def downscale_hardcoded_video(source: Path, output: Path, quality: int,
+                                    plan: Dict[str, Any], clip_secs: float,
+                                    status: Message, job: Dict[str, Any]) -> Tuple[bool, str]:
+    """Scale pixels from the subtitled master; preserve its audio/subtitle tracks by copying."""
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-nostdin", "-loglevel", "warning", "-nostats",
+           "-progress", "pipe:1", "-i", str(source.resolve()), "-map", "0:v:0",
+           "-map", "0:a?", "-map", "0:s?", "-dn", "-map_chapters", "-1",
+           "-vf", f"scale=-2:{quality}:flags=lanczos", *plan["vargs"], "-c:a", "copy", "-c:s", "copy"]
+    if plan.get("faststart"):
+        cmd += ["-movflags", "+faststart"]
+    cmd.append(str(output.resolve()))
+    ok, reason = await ve.run_ffmpeg_job(cmd, job, status, f"Downscaling to {quality}p", clip_secs,
+                                            stall_timeout=STALL_TIMEOUT)
+    if ok and (not output.is_file() or output.stat().st_size <= 0):
+        return False, "no_output"
+    return ok, reason
 
 
 async def multi_quality_job(
     client: Client, chat_id: int, user_id: int, session: Dict[str, Any],
     start_secs: int, end_secs: Optional[int], job: Dict[str, Any], qualities: list,
 ) -> None:
-    """Render, upload and remove each version before starting the next one."""
+    """Hardcode once, retain the delivered master, and downscale it for remaining outputs."""
     lib = lib_get(user_id)
-    if not lib or not session.get("srt_path"):
+    burned_source = bool(session.get("burned_source"))
+    if not lib or (not burned_source and not session.get("srt_path")):
         job["outcome"], job["error"] = "failed", "Video or subtitle not found"
         await finish_job(client, chat_id, user_id)
         await client.send_message(chat_id, "⚠️ Video or SRT file not found. Please send them again.")
         return
+    if burned_source and not lib.get("hardcoded_master"):
+        job["outcome"], job["error"] = "failed", "Hardcoded master is no longer available"
+        await finish_job(client, chat_id, user_id)
+        await client.send_message(chat_id, "⚠️ The retained hardcoded video is no longer available.")
+        return
 
-    info, orig_name = lib["info"], lib["name"]
+    info = lib["info"]
+    orig_name = session.get("multi_original_name") or lib["name"]
     source = Path(lib["path"])
-    original_ext = Path(orig_name).suffix
-    ext = original_ext.lower()
-    send_ext = original_ext
+    original_ext = Path(lib["name"]).suffix
+    ext, send_ext = original_ext.lower(), original_ext
     stamp = f"{user_id}_{time.time_ns()}"
     snapshot = OUTPUT_DIR / f"multi_{stamp}.srt"
     ass = OUTPUT_DIR / f"multi_{stamp}.ass"
     output = OUTPUT_DIR / f"multi_{stamp}{ext}"
-    thumb = OUTPUT_DIR / f"multi_{stamp}.jpg"
     status = None
     completed = []
+    master = source if burned_source else None
     try:
         qualities = validate_qualities(qualities, info.get("height", 0))
+        if burned_source:
+            start_secs, end_secs = 0, None  # master is already trimmed and subtitled
         total = float(info.get("duration") or 0)
         if start_secs < 0 or (total and start_secs >= total):
             raise ValueError("The start time is beyond the video length.")
@@ -7368,23 +7550,24 @@ async def multi_quality_job(
             await deny_message(client, chat_id, reason)
             return
 
-        # Snapshot the subtitle and render its ASS once. This also freezes the intro,
-        # watermark, delay and style if the user changes settings during the batch.
-        shutil.copyfile(session["srt_path"], snapshot)
         style = dict(session.get("style_snapshot") or {})
         if not style.get("font"):
             style["font"] = SUB_FONT_FAMILY
         delay_ms = int(session.get("delay_ms", 0))
         wm_text = session.get("watermark_snapshot")
-        convert_srt_to_ass(snapshot, ass, watermark_text=wm_text,
-                           offset_ms=int(start_secs * 1000), clip_len_ms=int(clip_secs * 1000),
-                           shift_ms=delay_ms, style=style, intro_user_id=user_id,
-                           intro_snapshot=session.get("intro_snapshot"), intro_brand=session.get("intro_brand"),
-                           watermark_style=session.get("watermark_style_snapshot"))
-        job["multi_ass"] = str(ass)
-        # One policy is used for all outputs, including when Auto chooses a preset.
-        plan = build_multi_quality_plan(info, ext, session.get("speed", DEFAULT_SPEED), session.get("keep_audio"),
-                                        session.get("keep_subs"), clip_secs=clip_secs)
+        if master is None:
+            # The ASS file is rendered only into the highest selected version.
+            shutil.copyfile(session["srt_path"], snapshot)
+            convert_srt_to_ass(snapshot, ass, watermark_text=wm_text,
+                               offset_ms=int(start_secs * 1000), clip_len_ms=int(clip_secs * 1000),
+                               shift_ms=delay_ms, style=style, intro_user_id=user_id,
+                               intro_snapshot=session.get("intro_snapshot"), intro_brand=session.get("intro_brand"),
+                               watermark_style=session.get("watermark_style_snapshot"))
+            job["multi_ass"] = str(ass)
+        audio_selection = set(range(len(info.get("audio", [])))) if burned_source else session.get("keep_audio")
+        sub_selection = set(range(len(info.get("subs", [])))) if burned_source else session.get("keep_subs")
+        plan = build_multi_quality_plan(info, ext, session.get("speed", DEFAULT_SPEED), audio_selection,
+                                        sub_selection, clip_secs=clip_secs)
         status = await client.send_message(chat_id, "🔍 Preparing multi-quality rendering…", reply_markup=CANCEL_KB)
         for index, quality in enumerate(qualities):
             if job.get("cancelled"):
@@ -7394,15 +7577,18 @@ async def multi_quality_job(
                 job["error"] = "Access or credit limit reached"
                 await deny_message(client, chat_id, reason)
                 break
+            is_first = master is None
             job.update(target_height=quality, quality_index=index + 1, quality_total=len(qualities),
                        stage=f"Preparing {quality}p ({index + 1}/{len(qualities)})", progress=0)
-            output_info = dict(info, width=max(2, round(info["width"] * quality / info["height"] / 2) * 2), height=quality)
+            out_width = max(2, round(info["width"] * quality / info["height"] / 2) * 2)
+            output_info = dict(info, width=out_width, height=quality)
             est = qe.estimate_output_bytes(plan["policy"], output_info, clip_secs, plan["a_total"])
             if est > TG_MAX_UPLOAD:
                 raise ValueError(f"Estimated {quality}p output exceeds the configured Telegram upload limit.")
             if shutil.disk_usage(OUTPUT_DIR).free < est * 1.2 + 200 * 1024 * 1024:
                 raise ValueError(f"Not enough disk space for the {quality}p output.")
-            await safe_edit(status, f"🎬 Rendering {quality}p ({index + 1}/{len(qualities)})…", cancel=True)
+            action = "Rendering" if is_first else "Downscaling"
+            await safe_edit(status, f"🎬 {action} {quality}p ({index + 1}/{len(qualities)})…", cancel=True)
             if ENCODE_SEM.locked():
                 await safe_edit(status, f"⏳ Waiting for an encoding slot for {quality}p…", cancel=True)
             while not job.get("cancelled"):
@@ -7417,10 +7603,16 @@ async def multi_quality_job(
                 if job.get("cancelled"):
                     break
                 await send_event_sticker(client, chat_id, "encoding", job)
-                success, reason = await hardcode_video_ffmpeg(
-                    video_path=source, srt_path=snapshot, output_path=output, info=info, plan=plan,
-                    start_secs=start_secs, clip_secs=clip_secs, use_t=use_t, wm_text=wm_text,
-                    status_msg=status, job=job, delay_ms=delay_ms, style=style, intro_user_id=user_id)
+                if is_first:
+                    success, reason = await hardcode_video_ffmpeg(
+                        video_path=source, srt_path=snapshot, output_path=output, info=info, plan=plan,
+                        start_secs=start_secs, clip_secs=clip_secs, use_t=use_t, wm_text=wm_text,
+                        status_msg=status, job=job, delay_ms=delay_ms, style=style, intro_user_id=user_id)
+                else:
+                    success, reason = await downscale_hardcoded_video(master, output, quality, plan,
+                                                                      clip_secs, status, job)
+                logger.info("Multi-quality %s: %sp encoder exited (success=%s, reason=%s)",
+                            job.get("dashboard_id", "unknown"), quality, success, reason)
             finally:
                 ENCODE_SEM.release()
                 await cleanup_event_sticker(chat_id, job, "encoding")
@@ -7430,78 +7622,16 @@ async def multi_quality_job(
                 break
             if output.stat().st_size > TG_MAX_UPLOAD:
                 raise ValueError(f"The {quality}p output exceeds the configured Telegram upload limit.")
-            if qe.QUALITY_VERIFY and not job.get("cancelled"):
-                await safe_edit(status, f"🛡 Checking {quality}p ({index + 1}/{len(qualities)})…", cancel=True)
-                await send_event_sticker(client, chat_id, "quality", job)
-                try:
-                    verify_task = asyncio.create_task(ve.verify_output(
-                        source, info, output, plan, start_secs, clip_secs,
-                        snapshot, delay_ms, job, scaled_reference=True, quick=True))
-                    try:
-                        deadline = asyncio.get_running_loop().time() + MULTI_VERIFY_TIMEOUT_SECONDS
-                        while not verify_task.done():
-                            if job.get("cancelled"):
-                                raise RuntimeError("Verification cancelled")
-                            remaining = deadline - asyncio.get_running_loop().time()
-                            if remaining <= 0:
-                                raise TimeoutError("Verification timed out")
-                            await asyncio.wait({verify_task}, timeout=min(1, remaining))
-                        out_info, checks = await verify_task
-                    finally:
-                        if not verify_task.done():
-                            verify_task.cancel()
-                            verify_task.add_done_callback(_consume_background_task_result)
-                            # A verifier that fails to stop must not block every upload.
-                            done, _ = await asyncio.wait({verify_task}, timeout=MULTI_VERIFY_CANCEL_GRACE_SECONDS)
-                            if not done:
-                                logger.error("%sp verification did not stop after cancellation", quality)
-                    report = qe.comparison_report(info, out_info, plan["policy"], checks,
-                                                  src_bytes=int(lib.get("size", 0) * clip_secs / total) if total else 0,
-                                                  out_bytes=output.stat().st_size)
-                    await _multi_quality_notice(client, chat_id,
-                                                f"{quality}p (quick check: first second decoded; "
-                                                f"subtitle presence and visual metrics not checked)\n{report}")
-                except Exception as exc:
-                    if not job.get("cancelled"):
-                        logger.warning("%sp verification failed: %s", quality, exc, exc_info=True)
-                        await _multi_quality_notice(client, chat_id,
-                                                    f"⚠️ Could not verify the {quality}p output; continuing to upload.")
-                finally:
-                    try:
-                        await asyncio.wait_for(cleanup_event_sticker(chat_id, job, "quality"),
-                                               timeout=MULTI_NOTIFICATION_TIMEOUT_SECONDS)
-                    except Exception:
-                        logger.warning("Could not clean up quality sticker for %sp", quality, exc_info=True)
-            if job.get("cancelled"):
-                break
-            # This is a distinct stage; otherwise slow probe/thumbnail work leaves the
-            # last visible message stuck on "Checking" even though verification ended.
-            await safe_edit(status, f"📦 Preparing {quality}p for upload ({index + 1}/{len(qualities)})…", cancel=True)
-            width, height, duration = output_info["width"], quality, int(clip_secs)
-            try:
-                probed = await asyncio.wait_for(get_video_metadata(output), MULTI_METADATA_TIMEOUT_SECONDS)
-                if all(probed):
-                    width, height, duration = probed
-            except Exception:
-                logger.warning("Could not read %sp upload metadata; using expected dimensions", quality, exc_info=True)
-            if job.get("cancelled"):
-                break
-            try:
-                has_thumb = await asyncio.wait_for(generate_thumbnail(output, thumb, duration or clip_secs),
-                                                   MULTI_THUMB_TIMEOUT_SECONDS)
-            except Exception:
-                logger.warning("Could not create %sp thumbnail; uploading without one", quality, exc_info=True)
-                has_thumb = False
-            if job.get("cancelled"):
-                break
             send_name = quality_filename(session.get("multi_output_name") or orig_name, quality, send_ext)
-            caption = caption_for_delivery(ve.build_caption(orig_name, height, plan["vlabel"], duration or clip_secs,
+            caption = caption_for_delivery(ve.build_caption(orig_name, quality, plan["vlabel"], clip_secs,
                                                             plan["audio_labels"]), send_name)
+            # No post-encode verification, metadata probing or thumbnail delays before upload.
             await safe_edit(status, f"📤 Uploading {quality}p ({index + 1}/{len(qualities)})…", cancel=True)
+            logger.info("Multi-quality %s: uploading %sp", job.get("dashboard_id", "unknown"), quality)
             await send_event_sticker(client, chat_id, "upload", job)
             try:
                 sent = await upload_result(client, chat_id, output, send_name, caption, status, job,
-                                           width, height, duration or int(clip_secs), thumb if has_thumb else None,
+                                           out_width, quality, int(clip_secs), None,
                                            force_document=ext not in (".mp4", ".m4v"))
             finally:
                 await cleanup_event_sticker(chat_id, job, "upload")
@@ -7513,13 +7643,45 @@ async def multi_quality_job(
             completed.append(quality)
             access_commit(user_id, "hc")
             job.update(output_name=send_name, output_size=size)
-            # If a later version fails, dashboard retry starts with the undelivered versions.
             retry_spec = dict(job.get("retry_spec") or {})
             retry_spec["qualities"] = qualities[index + 1:]
             dashboard_history_set_retry(job, retry_spec)
-            # Never start another encode while a previous output is still on disk.
-            output.unlink()
-            _unlink(thumb)
+            logger.info("Multi-quality %s: %sp upload completed", job.get("dashboard_id", "unknown"), quality)
+            if is_first:
+                if job.get("cancelled"):
+                    break  # do not delete the original after a cancellation
+                await safe_edit(status, f"📦 Retaining {quality}p for lower qualities…", cancel=True)
+                # This is library metadata collection AFTER delivery, not a verification step.
+                # On failure, leave the original untouched and stop rather than losing data.
+                try:
+                    master_info = await asyncio.wait_for(ve.probe_video(output), MULTI_METADATA_TIMEOUT_SECONDS)
+                    if (not master_info.get("width") or master_info.get("height") != quality
+                            or not master_info.get("duration")):
+                        raise ValueError("Invalid video metadata")
+                except Exception as exc:
+                    raise RuntimeError("Could not read the delivered video's metadata; the original was retained") from exc
+                try:
+                    master_raw = await asyncio.wait_for(ve.probe_raw(output), MULTI_METADATA_TIMEOUT_SECONDS)
+                except Exception:
+                    logger.warning("Could not read detailed master metadata", exc_info=True)
+                    master_raw = {}
+                if job.get("cancelled"):
+                    break
+                try:
+                    master, removed = await promote_hardcoded_master(user_id, source, output, send_name,
+                                                                      master_info, master_raw, job)
+                except Exception as exc:
+                    raise RuntimeError("Could not safely retain the delivered video; this job did not delete the original") from exc
+                retry_spec.update(source_path=str(master), burned_source=True, multi_original_name=orig_name,
+                                  start=0, end=None)
+                dashboard_history_set_retry(job, retry_spec)
+                if not removed:
+                    try:
+                        await client.send_message(chat_id, "⚠️ The hardcoded video was retained, but the original could not be deleted.")
+                    except Exception:
+                        logger.warning("Could not report original deletion failure", exc_info=True)
+            else:
+                _unlink(output)
         if job.get("cancelled"):
             job["outcome"] = "cancelled"
             await safe_edit(status, "❌ Multi-quality job stopped. Already delivered versions remain in the chat.")
@@ -7531,6 +7693,11 @@ async def multi_quality_job(
             job["outcome"] = "failed"
             await safe_edit(status, "⚠️ Processing stopped. Already delivered versions remain in the chat.")
     except Exception as exc:
+        if job.get("cancelled"):
+            job["outcome"] = "cancelled"
+            if status:
+                await safe_edit(status, "❌ Multi-quality job stopped. Already delivered versions remain in the chat.")
+            return
         job["outcome"], job["error"] = "failed", str(exc)[:500]
         logger.error("Multi-quality job failed for %s: %s", user_id, exc, exc_info=True)
         text = f"❌ Multi-quality processing stopped: {str(exc)[:200]}\nAlready delivered versions remain in the chat."
@@ -7539,7 +7706,7 @@ async def multi_quality_job(
         else:
             await client.send_message(chat_id, text)
     finally:
-        for path in (output, thumb, ass, snapshot):
+        for path in (output, ass, snapshot):
             _unlink(path)
         job.pop("multi_ass", None)
         job.pop("vf_info", None)
@@ -8476,21 +8643,34 @@ async def dashboard_retry_job(request: web.Request) -> web.Response:
         return dashboard_json({"ok": True, "job_id": job.get("dashboard_id")}, 202)
     if spec.get("kind") not in ("hardcode", "embed"):
         raise web.HTTPConflict(text="This job cannot be retried")
-    if not lib or not session or not session.get("srt_path") or not Path(session["srt_path"]).is_file():
+    if not lib:
+        raise web.HTTPConflict(text="Required video is no longer available")
+    burned_source = bool(spec.get("burned_source")) and "qualities" in spec
+    if burned_source:
+        if not lib.get("hardcoded_master") or str(lib.get("path") or "") != spec.get("source_path"):
+            raise web.HTTPConflict(text="The retained hardcoded video is no longer available")
+        session = USER_DATA.setdefault(uid, {})
+    elif not session or not session.get("srt_path") or not Path(session["srt_path"]).is_file():
         raise web.HTTPConflict(text="Required source or subtitle file is no longer available")
     info = lib["info"]
+    audio = (set(range(len(info.get("audio", [])))) if burned_source else
+             dashboard_track_selection(spec.get("keep_audio"), len(info.get("audio", []))))
+    subs = (set(range(len(info.get("subs", [])))) if burned_source else
+            dashboard_track_selection(spec.get("keep_subs"), len(info.get("subs", []))))
     session.update(speed=spec.get("speed", DEFAULT_SPEED), add_watermark=bool(spec.get("add_watermark")),
-                   delay_ms=int(spec.get("delay_ms", 0)),
-                   keep_audio=dashboard_track_selection(spec.get("keep_audio"), len(info.get("audio", []))),
-                   keep_subs=dashboard_track_selection(spec.get("keep_subs"), len(info.get("subs", []))))
-    retry_job_spec = {"type": spec["kind"], "start": int(spec.get("start", 0)), "end": spec.get("end")}
+                   delay_ms=int(spec.get("delay_ms", 0)), keep_audio=audio, keep_subs=subs)
+    retry_job_spec = {"type": spec["kind"], "start": 0 if burned_source else int(spec.get("start", 0)),
+                      "end": None if burned_source else spec.get("end")}
     if "qualities" in spec:
-        if str(lib.get("path") or "") != spec.get("source_path") or str(session.get("srt_path") or "") != spec.get("subtitle_path"):
+        if (str(lib.get("path") or "") != spec.get("source_path") or
+                (not burned_source and str(session.get("srt_path") or "") != spec.get("subtitle_path"))):
             raise web.HTTPConflict(text="The original source or subtitle has been replaced; start a new job instead.")
         try:
             retry_job_spec["qualities"] = validate_qualities(spec["qualities"], info.get("height", 0))
             retry_job_spec["multi_settings"] = spec.get("multi_settings")
             retry_job_spec["multi_output_name"] = spec.get("multi_output_name")
+            retry_job_spec["burned_source"] = burned_source
+            retry_job_spec["multi_original_name"] = spec.get("multi_original_name")
         except ValueError as exc:
             raise web.HTTPConflict(text=str(exc))
     session["tk"] = {"audio": session["keep_audio"], "subs": session["keep_subs"], "spec": retry_job_spec}
