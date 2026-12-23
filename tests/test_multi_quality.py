@@ -75,7 +75,7 @@ class SequentialDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.job = {'cancelled': False, 'outcome': 'failed', 'retry_spec': {
             'kind': 'hardcode', 'qualities': [1080, 720, 480], 'source_path': str(self.src)}}
         self.client = SimpleNamespace(send_message=AsyncMock(return_value=Message()))
-        self.events, self.commits = [], []
+        self.events, self.commits, self.sources = [], [], []
         self.patches = [
             patch.object(main, 'OUTPUT_DIR', self.output_dir), patch.object(main, 'LIBRARY_DIR', self.library),
             patch.dict(main.LIBRARY, {7: self.lib}, clear=True), patch.dict(main.JOBS, {}, clear=True),
@@ -88,7 +88,8 @@ class SequentialDeliveryTests(unittest.IsolatedAsyncioTestCase):
             patch.object(main, 'send_event_sticker', new=AsyncMock()),
             patch.object(main, 'cleanup_event_sticker', new=AsyncMock()),
             patch.object(main, 'finish_job', new=AsyncMock()), patch.object(main, 'safe_edit', new=AsyncMock()),
-            patch.object(main.ve, 'probe_video', new=AsyncMock(return_value=dict(self.info))),
+            patch.object(main.ve, 'probe_video', new=AsyncMock(side_effect=lambda path: dict(
+                self.info, height=self.job.get('target_height', 1080)))),
             patch.object(main.ve, 'probe_raw', new=AsyncMock(return_value={'streams': []})),
             patch.object(main.ve, 'build_caption', return_value='caption'),
             patch.object(main, 'dashboard_history_set_retry', side_effect=lambda job, spec: job.update(retry_spec=dict(spec))),
@@ -115,10 +116,14 @@ class SequentialDeliveryTests(unittest.IsolatedAsyncioTestCase):
             if not allow_raw:
                 self.assertFalse(self.src.exists(), 'raw input should be deleted after master registration')
             self.assertEqual(source, Path(main.LIBRARY[7]['path']))
-            self.assertEqual(source.read_bytes(), b'hardcoded master')
+            expected = b'hardcoded master' if not self.sources else b'downscaled 720'
+            self.assertEqual(source.read_bytes(), expected)
+            if self.sources:
+                self.assertFalse(self.sources[-1].exists(), 'preceding source survived the next successful upload')
+            self.sources.append(source)
             self.assertFalse(output.exists(), 'previous temporary quality was not cleaned')
             self.events.append(('downscale', quality))
-            output.write_bytes(b'downscaled')
+            output.write_bytes(f'downscaled {quality}'.encode())
             return True, 'ok'
 
         async def upload(client, chat_id, path, send_name, *args, **kwargs):
@@ -153,6 +158,9 @@ class SequentialDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.src.exists())
         self.assertTrue(Path(entry['path']).is_file())
         self.assertTrue(entry['hardcoded_master'])
+        self.assertEqual(entry['info']['height'], 480)
+        self.assertEqual(Path(entry['path']).read_bytes(), b'downscaled 480')
+        self.assertTrue(all(not path.exists() for path in self.sources))
         self.assertLessEqual(entry['expires'], time.time() + 12 * 3600)
         self.assertGreaterEqual(entry['expires'], before + 12 * 3600)
         self.assertEqual(self.job['retry_spec']['qualities'], [])
@@ -186,14 +194,12 @@ class SequentialDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.job['outcome'], 'failed')
 
     async def test_first_selected_720p_becomes_master(self):
-        master_info = dict(self.info, width=1280, height=720)
-        with patch.object(main.ve, 'probe_video', new=AsyncMock(return_value=master_info)):
-            encode, scale = await self.run_batch(qualities=(720, 480))
+        encode, scale = await self.run_batch(qualities=(720, 480))
         self.assertEqual(encode.await_count, 1)
         self.assertEqual(scale.await_count, 1)
         self.assertEqual(self.events, [('hardcode', 720), ('upload', 'Movie.720p.mkv'),
                                        ('downscale', 480), ('upload', 'Movie.480p.mkv')])
-        self.assertEqual(main.LIBRARY[7]['info']['height'], 720)
+        self.assertEqual(main.LIBRARY[7]['info']['height'], 480)
         self.assertFalse(self.src.exists())
 
     async def test_metadata_failure_leaves_original_and_records_delivery(self):
@@ -206,11 +212,12 @@ class SequentialDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.job['outcome'], 'failed')
         self.assertIn('original was retained', self.job['error'])
 
-    async def test_metadata_runs_only_after_first_upload(self):
+    async def test_metadata_runs_only_after_each_upload(self):
         async def probe(path):
-            self.assertIn(('upload', 'Movie.1080p.mkv'), self.events)
-            self.assertTrue(self.src.exists())
-            return dict(self.info)
+            quality = self.job['target_height']
+            self.assertIn(('upload', f'Movie.{quality}p.mkv'), self.events)
+            self.assertTrue(Path(main.LIBRARY[7]['path']).exists())
+            return dict(self.info, height=quality)
         with patch.object(main.ve, 'probe_video', side_effect=probe):
             await self.run_batch()
         self.assertEqual(self.job['outcome'], 'completed')
@@ -361,7 +368,12 @@ class SequentialDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.events.clear(); self.job['cancelled'] = False
         sess = {'burned_source': True, 'multi_original_name': 'Movie.1080p.mkv', 'speed': 'fast'}
         async def downscale(src, output, quality, plan, clip_secs, status, job):
-            self.assertEqual(src, master)
+            self.assertEqual(src, Path(main.LIBRARY[7]['path']))
+            if quality == 720:
+                self.assertEqual(src, master)
+            else:
+                self.assertFalse(master.exists())
+                self.assertEqual(src.read_bytes(), b'lower')
             self.events.append(('downscale', quality)); output.write_bytes(b'lower')
             return True, 'ok'
         async def upload(client, chat, path, name, *args, **kwargs):
@@ -374,7 +386,9 @@ class SequentialDeliveryTests(unittest.IsolatedAsyncioTestCase):
         hardcode.assert_not_awaited(); convert.assert_not_called()
         self.assertEqual(self.events, [('downscale', 720), ('upload', 'Movie.720p.mkv'),
                                        ('downscale', 480), ('upload', 'Movie.480p.mkv')])
-        self.assertTrue(master.exists())
+        self.assertFalse(master.exists())
+        self.assertTrue(Path(main.LIBRARY[7]['path']).exists())
+        self.assertEqual(main.LIBRARY[7]['info']['height'], 480)
         self.assertEqual(self.job['outcome'], 'completed')
 
     async def test_downscale_command_copies_tracks_and_never_uses_ass(self):
