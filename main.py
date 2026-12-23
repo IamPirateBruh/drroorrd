@@ -4428,9 +4428,10 @@ def quality_selection_view(lib: Dict[str, Any], selection: Dict[str, Any]) -> Tu
     rows.append([InlineKeyboardButton("Original resolution (existing workflow)", callback_data=f"quality:{token}:original")])
     rows.append([InlineKeyboardButton("✖ Cancel", callback_data=f"quality:{token}:cancel")])
     text = ("📐 **Output resolution**\n\nSelect one or more sizes. The highest is hardcoded and sent first; "
-            "lower sizes are downscaled from that version.\n\n"
-            "⚠️ After the first successful upload, the server's original video is deleted and the hardcoded "
-            "version is kept for up to 12 hours. If you selected a clip, only that clip is retained.\n\n"
+            "each lower size is downscaled from the preceding delivered version.\n\n"
+            "⚠️ After the first successful upload, the server's original video is deleted. Each delivered "
+            "version replaces the preceding one in the library; the last is kept for up to 12 hours. "
+            "If you selected a clip, only that clip is retained.\n\n"
             "Each delivered version uses one free use or credit. Original resolution keeps the existing workflow.")
     if not levels:
         text += "\n\nNo listed quality is available without upscaling this source."
@@ -7419,7 +7420,7 @@ MULTI_METADATA_TIMEOUT_SECONDS = 25
 async def promote_hardcoded_master(user_id: int, original: Path, rendered: Path, name: str,
                                     info: Dict[str, Any], raw: Dict[str, Any],
                                     job: Optional[Dict[str, Any]] = None) -> Tuple[Path, bool]:
-    """Commit the delivered master to the managed library before removing the raw input."""
+    """Register a delivered version before removing its managed source file."""
     root = LIBRARY_DIR.resolve()
     original = original.resolve()
 
@@ -7427,9 +7428,9 @@ async def promote_hardcoded_master(user_id: int, original: Path, rendered: Path,
         current = LIBRARY.get(user_id)
         if (not current or Path(current.get("path", "")).resolve() != original
                 or original.parent != root or not original.is_file()):
-            raise RuntimeError("The original video is no longer the active managed library file")
+            raise RuntimeError("The source video is no longer the active managed library file")
         if job and job.get("cancelled"):
-            raise RuntimeError("Retention cancelled; the original was not removed")
+            raise RuntimeError("Retention cancelled; the source was not removed")
 
     check_source()
     if not rendered.is_file() or rendered.stat().st_size <= 0:
@@ -7455,8 +7456,11 @@ async def promote_hardcoded_master(user_id: int, original: Path, rendered: Path,
                 raise
         check_source()  # the user or cancellation may have changed state while copying
         now = time.time()
+        previous = LIBRARY[user_id]
+        # Keep the original hardcoded master's fixed expiry when replacing it.
+        expires = previous["expires"] if previous.get("hardcoded_master") else now + 12 * 3600
         entry = {"path": str(target), "name": name, "size": target.stat().st_size,
-                 "info": info, "raw": raw, "added": now, "expires": now + 12 * 3600,
+                 "info": info, "raw": raw, "added": now, "expires": expires,
                  "telegram_original": False, "hardcoded_master": True}
         persist_library_entry(user_id, entry, strict=True)
     except BaseException:
@@ -7476,14 +7480,14 @@ async def promote_hardcoded_master(user_id: int, original: Path, rendered: Path,
         original.unlink()
         return target, True
     except OSError:
-        logger.warning("Could not delete the original video after retaining the master", exc_info=True)
+        logger.warning("Could not delete the previous video after retaining its replacement", exc_info=True)
         return target, False
 
 
 async def downscale_hardcoded_video(source: Path, output: Path, quality: int,
                                     plan: Dict[str, Any], clip_secs: float,
                                     status: Message, job: Dict[str, Any]) -> Tuple[bool, str]:
-    """Scale pixels from the subtitled master; preserve its audio/subtitle tracks by copying."""
+    """Scale the preceding subtitled version, copying its audio and subtitle tracks."""
     cmd = ["ffmpeg", "-y", "-hide_banner", "-nostdin", "-loglevel", "warning", "-nostats",
            "-progress", "pipe:1", "-i", str(source.resolve()), "-map", "0:v:0",
            "-map", "0:a?", "-map", "0:s?", "-dn", "-map_chapters", "-1",
@@ -7502,7 +7506,7 @@ async def multi_quality_job(
     client: Client, chat_id: int, user_id: int, session: Dict[str, Any],
     start_secs: int, end_secs: Optional[int], job: Dict[str, Any], qualities: list,
 ) -> None:
-    """Hardcode once, retain the delivered master, and downscale it for remaining outputs."""
+    """Hardcode once, then successively downscale each delivered version."""
     lib = lib_get(user_id)
     burned_source = bool(session.get("burned_source"))
     if not lib or (not burned_source and not session.get("srt_path")):
@@ -7644,44 +7648,47 @@ async def multi_quality_job(
             access_commit(user_id, "hc")
             job.update(output_name=send_name, output_size=size)
             retry_spec = dict(job.get("retry_spec") or {})
-            retry_spec["qualities"] = qualities[index + 1:]
+            # Until the newly delivered version is safely retained, a retry must
+            # recreate it from the previous version to preserve the chain.
+            retry_spec["qualities"] = qualities[index + 1:] if is_first else qualities[index:]
             dashboard_history_set_retry(job, retry_spec)
             logger.info("Multi-quality %s: %sp upload completed", job.get("dashboard_id", "unknown"), quality)
-            if is_first:
-                if job.get("cancelled"):
-                    break  # do not delete the original after a cancellation
-                await safe_edit(status, f"📦 Retaining {quality}p for lower qualities…", cancel=True)
-                # This is library metadata collection AFTER delivery, not a verification step.
-                # On failure, leave the original untouched and stop rather than losing data.
-                try:
-                    master_info = await asyncio.wait_for(ve.probe_video(output), MULTI_METADATA_TIMEOUT_SECONDS)
-                    if (not master_info.get("width") or master_info.get("height") != quality
-                            or not master_info.get("duration")):
-                        raise ValueError("Invalid video metadata")
-                except Exception as exc:
+            if job.get("cancelled"):
+                break  # never delete the preceding source after cancellation
+            await safe_edit(status, f"📦 Retaining {quality}p for lower qualities…", cancel=True)
+            # Metadata is collected only AFTER delivery. Keep the preceding source
+            # until its replacement is registered, so failure remains recoverable.
+            try:
+                master_info = await asyncio.wait_for(ve.probe_video(output), MULTI_METADATA_TIMEOUT_SECONDS)
+                if (not master_info.get("width") or master_info.get("height") != quality
+                        or not master_info.get("duration")):
+                    raise ValueError("Invalid video metadata")
+            except Exception as exc:
+                if is_first:
                     raise RuntimeError("Could not read the delivered video's metadata; the original was retained") from exc
+                raise RuntimeError("Could not read the delivered video's metadata; the preceding version was retained") from exc
+            try:
+                master_raw = await asyncio.wait_for(ve.probe_raw(output), MULTI_METADATA_TIMEOUT_SECONDS)
+            except Exception:
+                logger.warning("Could not read detailed master metadata", exc_info=True)
+                master_raw = {}
+            if job.get("cancelled"):
+                break
+            preceding = source if is_first else master
+            try:
+                master, removed = await promote_hardcoded_master(user_id, preceding, output, send_name,
+                                                                  master_info, master_raw, job)
+            except Exception as exc:
+                raise RuntimeError("Could not safely retain the delivered video; the preceding source was not deleted") from exc
+            retry_spec.update(source_path=str(master), burned_source=True, multi_original_name=orig_name,
+                              start=0, end=None, qualities=qualities[index + 1:])
+            dashboard_history_set_retry(job, retry_spec)
+            if not removed:
                 try:
-                    master_raw = await asyncio.wait_for(ve.probe_raw(output), MULTI_METADATA_TIMEOUT_SECONDS)
+                    detail = "original" if is_first else "preceding video"
+                    await client.send_message(chat_id, f"⚠️ The hardcoded video was retained, but the {detail} could not be deleted.")
                 except Exception:
-                    logger.warning("Could not read detailed master metadata", exc_info=True)
-                    master_raw = {}
-                if job.get("cancelled"):
-                    break
-                try:
-                    master, removed = await promote_hardcoded_master(user_id, source, output, send_name,
-                                                                      master_info, master_raw, job)
-                except Exception as exc:
-                    raise RuntimeError("Could not safely retain the delivered video; this job did not delete the original") from exc
-                retry_spec.update(source_path=str(master), burned_source=True, multi_original_name=orig_name,
-                                  start=0, end=None)
-                dashboard_history_set_retry(job, retry_spec)
-                if not removed:
-                    try:
-                        await client.send_message(chat_id, "⚠️ The hardcoded video was retained, but the original could not be deleted.")
-                    except Exception:
-                        logger.warning("Could not report original deletion failure", exc_info=True)
-            else:
-                _unlink(output)
+                    logger.warning("Could not report previous video deletion failure", exc_info=True)
         if job.get("cancelled"):
             job["outcome"] = "cancelled"
             await safe_edit(status, "❌ Multi-quality job stopped. Already delivered versions remain in the chat.")
